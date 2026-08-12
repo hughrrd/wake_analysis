@@ -1,0 +1,54 @@
+# wakepipe default configuration.
+# All lengths are in METERS unless stated otherwise. Source files may be in
+# millimetres; see capture.units, which is applied once at ingest.
+
+capture:
+  # Frame rate of the capture. The ZED .xyz export carries no timestamps, so
+  # this cannot be inferred. Leave null and express windows in frames; set it
+  # to convert second-based windows. Second-based windows ERROR if fps is null.
+  fps: null
+  units: mm            # source units: mm | m
+  # ZED IMAGE convention: X right, Y DOWN, Z forward. Up is therefore -y.
+  # Signs matter: they set which side of the datum counts as a crest.
+  up_axis: -y
+  forward_axis: z
+
+convert:
+  voxel_size: 0.02     # m; downsampled store cell size. null disables.
+  # The final frame of a capture is often truncated mid-write. Frames with
+  # fewer than min_points_per_frame points are recorded in the manifest with
+  # ok=false and skipped by later stages.
+  min_points_per_frame: 100000
+  batch_bytes: 268435456   # 256 MB CSV read block
+
+datum:
+  ransac:
+    threshold: 0.03    # m; inlier band half-width
+    iterations: 500
+    subsample: 200000  # points used for the fit (0 = all)
+    seed: 0
+  roi:
+    # The plane is fit to UNDISTURBED water only: the central wake region is
+    # masked out and the lateral flanks are kept.
+    lateral_exclude: 3.0   # mask out |lateral| < this
+    lateral_max: 12.0      # and keep only |lateral| < this
+    forward_min: 2.0
+    forward_max: 12.0
+  quality:
+    min_inlier_fraction: 0.25
+    max_residual_rms: 0.05      # m
+    max_tilt_deviation_deg: 5.0 # vs. the sequence median normal
+
+raster:
+  cell_size: 0.03      # m
+  bounds:
+    forward: [1.0, 14.0]
+    lateral: [-8.0, 8.0]
+  min_points_per_cell: 1
+
+temporal:
+  # Set exactly one. window_seconds requires capture.fps.
+  window_frames: 150
+  window_seconds: null
+  # Cells needing at least this many contributing frames to be valid.
+  min_frames_per_cell: 3

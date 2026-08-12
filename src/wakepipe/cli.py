@@ -1,0 +1,130 @@
+"""`wakepipe` command line interface."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+from .config import load_config
+from .pipeline import run_datum, run_heightmap
+from .store import convert
+from .xyz_reader import sniff_schema
+
+
+def _add_common(p: argparse.ArgumentParser) -> None:
+    p.add_argument("-c", "--config", type=Path, default=None,
+                   help="YAML config overriding configs/default.yaml")
+
+
+def cmd_inspect(args) -> int:
+    schema = sniff_schema(args.input)
+    size = Path(args.input).stat().st_size
+    print(json.dumps({
+        "path": str(args.input),
+        "size_bytes": size,
+        "size_GB": round(size / 1e9, 2),
+        "delimiter": schema.delimiter,
+        "has_header": schema.has_header,
+        "columns": schema.columns,
+        "frame_column": schema.frame_col,
+        "is_sequence": schema.is_sequence,
+        "has_rgb": schema.has_rgb,
+        "xyz_columns": list(schema.xyz_cols),
+    }, indent=2))
+    return 0
+
+
+def cmd_convert(args) -> int:
+    cfg = load_config(args.config)
+    voxel = args.voxel if args.voxel is not None else cfg.section("convert",
+                                                                 "voxel_size")
+    t0 = time.perf_counter()
+
+    def progress(rec, elapsed):
+        if rec.frame_id % max(args.log_every, 1) == 0:
+            rate = (rec.frame_id + 1) / max(elapsed, 1e-9)
+            print(f"  frame {rec.frame_id:>6}  {rec.n_points:>9,} pts  "
+                  f"{rate:5.2f} frames/s", flush=True)
+
+    man = convert(
+        args.input, args.out,
+        unit_scale=cfg.unit_scale,
+        voxel_size=voxel,
+        min_points_per_frame=cfg.section("convert", "min_points_per_frame"),
+        block_size=cfg.section("convert", "batch_bytes"),
+        max_frames=args.max_frames,
+        progress=progress if args.log_every else None,
+    )
+    meta = man.meta
+    print(f"\n[convert] {meta['n_frames']} frames "
+          f"({meta['n_frames_ok']} ok), {meta['total_points']:,} points "
+          f"in {time.perf_counter() - t0:.1f}s")
+    print(f"[convert] throughput: {meta.get('throughput_MB_s')} MB/s, "
+          f"{meta.get('points_per_s'):,.0f} pts/s")
+    if meta.get("projected_full_file_s"):
+        print(f"[convert] projected full-file time: "
+              f"{meta['projected_full_file_s'] / 60:.1f} min")
+    print(f"[convert] rgb: {meta['has_rgb']}  ->  {args.out}")
+    return 0
+
+
+def cmd_datum(args) -> int:
+    run_datum(args.run, load_config(args.config), voxel=not args.full_res)
+    return 0
+
+
+def cmd_heightmap(args) -> int:
+    run_heightmap(args.run, load_config(args.config), voxel=not args.full_res)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="wakepipe",
+                                 description="Stereo wake post-processing pipeline")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("inspect", help="report a point-cloud file's schema")
+    p.add_argument("input", type=Path)
+    p.set_defaults(func=cmd_inspect)
+
+    p = sub.add_parser("convert", help="stream a .xyz export into a frame store")
+    p.add_argument("input", type=Path)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--voxel", type=float, default=None,
+                   help="voxel size (m) for the downsampled store; 0 disables")
+    p.add_argument("--max-frames", type=int, default=None,
+                   help="stop after N frames (for a quick slice)")
+    p.add_argument("--log-every", type=int, default=10)
+    _add_common(p)
+    p.set_defaults(func=cmd_convert)
+
+    p = sub.add_parser("datum", help="fit the water plane per frame")
+    p.add_argument("run", type=Path)
+    p.add_argument("--full-res", action="store_true",
+                   help="fit on the full-res store instead of the voxel store")
+    _add_common(p)
+    p.set_defaults(func=cmd_datum)
+
+    p = sub.add_parser("heightmap", help="rasterise and temporally average")
+    p.add_argument("run", type=Path)
+    p.add_argument("--full-res", action="store_true")
+    _add_common(p)
+    p.set_defaults(func=cmd_heightmap)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except (RuntimeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
