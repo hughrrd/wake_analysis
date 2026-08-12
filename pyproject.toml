@@ -17,7 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 viz = ["open3d>=0.18"]
-gui = ["streamlit>=1.33"]
+gui = ["streamlit>=1.55", "plotly>=5.20"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]

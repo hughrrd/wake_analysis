@@ -42,6 +42,22 @@ def _sym_limit(z: np.ndarray, q: float = 99.0) -> float:
     return float(max(np.percentile(np.abs(finite), q), 1e-3))
 
 
+def window_label(stack) -> str:
+    """Human-readable record of the frames the average consumed.
+
+    The report must state its window: two reports over different hand-picked
+    stretches of the same run are otherwise indistinguishable.
+    """
+    ids = stack.frame_ids
+    if ids is None or len(ids) == 0:
+        return f"{stack.window} frames"
+    lo, hi = int(ids.min()), int(ids.max())
+    n = len(ids)
+    span = hi - lo + 1
+    gaps = f", {span - n} gap(s)" if span != n else ""
+    return f"{n} frames (ids {lo}–{hi}{gaps})"
+
+
 def build_report(
     root: str | Path, cfg: Config | None = None, out: str | Path | None = None,
     *, n_sections: int = 5,
@@ -91,7 +107,7 @@ def build_report(
     for s in sec_lat:
         ax.axvline(s, color="k", lw=0.7, ls=":", alpha=0.55)
     ax.set(xlabel="lateral (m, starboard +)", ylabel="downrange (m)",
-           title=f"Mean heightmap — {stack.window} frames @ "
+           title=f"Mean heightmap — {window_label(stack)} @ "
                  f"{hm.cell_size * 100:.0f} cm  (fill {hm.fill_fraction * 100:.0f}%)")
     fig.colorbar(im, ax=ax, label="height above datum (m)", shrink=0.86)
 
@@ -239,6 +255,7 @@ def build_report(
         f"wakepipe run report — {root.name}\n"
         f"{meta['n_frames']} frames ({short} excluded at ingest), "
         f"{meta['total_points']:,} points, rgb={meta['has_rgb']}   |   "
+        f"averaging window: {window_label(stack)}   |   "
         f"datum residual median {datum.residual_rms.median() * 1000:.1f} mm, "
         f"{flagged} frame(s) flagged   |   confidence: {summary.confidence}",
         fontsize=12.5,

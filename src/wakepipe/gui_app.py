@@ -390,7 +390,23 @@ def _render_run_detail(run_dir: Path, name: str) -> None:
 
 
 # ----------------------------------------------------------------------
-# Tab 3 -- Compare
+# Tab 3 -- Inspect
+# ----------------------------------------------------------------------
+
+def tab_inspect() -> None:
+    runs = [r for r in discover_runs(PROCESSED)
+            if (PROCESSED / r.name / "datum.parquet").exists()]
+    if not runs:
+        st.info("No run with a datum fit yet — the Inspect view needs "
+                "converted frames and their fitted water planes.")
+        return
+    name = st.selectbox("Run", [r.name for r in runs], key="insp_run")
+    from wakepipe.gui_inspect import render_inspect
+    render_inspect(PROCESSED / name, name)
+
+
+# ----------------------------------------------------------------------
+# Tab 4 -- Compare
 # ----------------------------------------------------------------------
 
 # (label, metrics key, decimals, unit, scale)
@@ -550,11 +566,14 @@ def main() -> None:
         st.caption("Long stages run in a separate process; closing this page "
                    "does not stop them.")
 
-    new_run, runs_tab, compare = st.tabs(["New Run", "Runs", "Compare"])
+    new_run, runs_tab, inspect_tab, compare = st.tabs(
+        ["New Run", "Runs", "Inspect", "Compare"])
     with new_run:
         tab_new_run()
     with runs_tab:
         tab_runs()
+    with inspect_tab:
+        tab_inspect()
     with compare:
         tab_compare()
 

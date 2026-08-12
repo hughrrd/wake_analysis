@@ -54,6 +54,11 @@ temporal:
   # Set exactly one. window_seconds requires capture.fps.
   window_frames: 150
   window_seconds: null
+  # Optional inclusive frame-id bounds selecting WHICH frames may enter the
+  # average (set from the GUI's Inspect tab). null = no bound. The window
+  # size above still applies within these bounds.
+  frame_start: null
+  frame_end: null
   # Cells needing at least this many contributing frames to be valid.
   min_frames_per_cell: 3
 

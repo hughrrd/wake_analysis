@@ -130,6 +130,23 @@ class Config:
             )
         return int(frames)
 
+    def frame_bounds(self) -> tuple[int | None, int | None]:
+        """Inclusive (start, end) frame-id bounds for temporal averaging.
+
+        Either side may be None (unbounded). Set from the GUI's Inspect tab to
+        average over a hand-picked stretch of good frames.
+        """
+        t = self.data.get("temporal", {})
+        start, end = t.get("frame_start"), t.get("frame_end")
+        start = None if start is None else int(start)
+        end = None if end is None else int(end)
+        if start is not None and end is not None and start > end:
+            raise ConfigError(
+                f"temporal.frame_start ({start}) must not exceed "
+                f"temporal.frame_end ({end})"
+            )
+        return start, end
+
 
 def load_config(path: str | Path | None = None) -> Config:
     """Load `path` merged over the packaged defaults."""

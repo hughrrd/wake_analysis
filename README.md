@@ -60,7 +60,7 @@ python3.12 -m venv .venv
 wakepipe gui
 ```
 
-Opens a local Streamlit app at <http://localhost:8501> with three tabs:
+Opens a local Streamlit app at <http://localhost:8501> with four tabs:
 
 - **New Run** — point it at a `.xyz` on disk (a path, not an upload: these files
   are tens of GB), name the run, pick a base config from `configs/` and edit the
@@ -73,6 +73,18 @@ Opens a local Streamlit app at <http://localhost:8501> with three tabs:
   confidence and headline metrics. Select one for the report figure, the full
   metric table, per-section metrics, datum diagnostics and the config that
   produced it.
+- **Inspect** — a 3D Plotly view of any converted run with a frame player
+  (slider, prev/next, ~2 fps play) so you can see exactly what the pipeline is
+  processing. Point-cloud mode shows the datum-corrected voxel store (capped at
+  150k displayed points, count shown; full-res frames are never loaded);
+  surface mode shows the per-frame or mean heightmap with dropout cells as
+  holes, never interpolated. Toggles overlay the fitted water plane and the
+  RANSAC datum inliers. Under the player, a per-frame diagnostics strip
+  (residual RMS, inlier fraction, camera height) marks flagged frames in red,
+  shades the frames the current mean heightmap consumed, and jumps the player
+  on click. An averaging-window selector writes `temporal.frame_start` /
+  `frame_end` into the run's config and re-runs heightmap → metrics → report
+  on that window; the report records the window used.
 - **Compare** — two runs side by side: heightmaps on a shared colour scale,
   overlaid centreline and face cross-sections, and a metric delta table. A run
   with `has_wave=False` is shown but visibly flagged.
@@ -145,7 +157,8 @@ src/wakepipe/
   pipeline.py        stage drivers over a converted store
   runstate.py        per-run state file: status, timings, config snapshot
   runner.py          sequential stage execution in its own process
-  gui_app.py         Streamlit app (New Run / Runs / Compare)
+  gui_app.py         Streamlit app (New Run / Runs / Inspect / Compare)
+  gui_inspect.py     Inspect tab: 3D frame player, diagnostics strip, window
   viz.py             2D overview figure, Open3D viewer
   cli.py             `wakepipe` entry point
   synth.py           simple analytic surface (pipeline plumbing tests)

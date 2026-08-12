@@ -145,6 +145,7 @@ class TemporalStack:
     n_frames: np.ndarray       # (n_fwd, n_lat) int32, contributing frames per cell
     window: int
     foam: np.ndarray | None = None  # (n_fwd, n_lat) float32 foam fraction, if RGB
+    frame_ids: np.ndarray | None = None  # int64 ids the average actually consumed
 
     @property
     def std(self) -> np.ndarray:

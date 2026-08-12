@@ -57,8 +57,15 @@ def execute(
     source: str | None = None,
     skip_convert: bool = False,
     max_frames: int | None = None,
+    stages: tuple[str, ...] | None = None,
 ) -> RunState:
-    """Run convert -> datum -> heightmap -> metrics -> report in order."""
+    """Run convert -> datum -> heightmap -> metrics -> report in order.
+
+    `stages` restricts execution to a subset (in pipeline order); stages not
+    selected keep whatever status they already had. Used by the Inspect tab to
+    re-run heightmap -> metrics -> report after a window change without paying
+    for convert and datum again.
+    """
     run_dir = Path(run_dir)
     state = RunState.load(run_dir)
     log = Logger(run_dir / LOG_FILE)
@@ -106,7 +113,14 @@ def execute(
         "report": lambda: log(f"[report] wrote {build_report(run_dir, cfg)}"),
     }
 
+    if stages is not None:
+        unknown = set(stages) - set(actions)
+        if unknown:
+            raise ValueError(f"unknown stage(s): {sorted(unknown)}")
+
     for name, action in actions.items():
+        if stages is not None and name not in stages:
+            continue
         log.rule(f"STAGE: {name}")
         state.start_stage(name)
         state.save(run_dir)
@@ -141,10 +155,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--source", default=None)
     ap.add_argument("--skip-convert", action="store_true")
     ap.add_argument("--max-frames", type=int, default=None)
+    ap.add_argument("--stages", default=None,
+                    help="comma-separated subset of stages to run")
     args = ap.parse_args(argv)
 
+    stages = tuple(s for s in args.stages.split(",") if s) if args.stages else None
     state = execute(args.run_dir, source=args.source,
-                    skip_convert=args.skip_convert, max_frames=args.max_frames)
+                    skip_convert=args.skip_convert, max_frames=args.max_frames,
+                    stages=stages)
     return 0 if state.status == "complete" else 1
 
 
@@ -154,6 +172,7 @@ def start_background(
     source: str | None = None,
     skip_convert: bool = False,
     max_frames: int | None = None,
+    stages: tuple[str, ...] | None = None,
 ):
     """Spawn the runner as a detached process and return the Popen handle.
 
@@ -169,6 +188,8 @@ def start_background(
         cmd.append("--skip-convert")
     if max_frames:
         cmd += ["--max-frames", str(max_frames)]
+    if stages:
+        cmd += ["--stages", ",".join(stages)]
     return subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.STDOUT, start_new_session=True)
 

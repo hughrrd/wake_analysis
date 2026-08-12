@@ -87,9 +87,23 @@ def run_heightmap(
         raise RuntimeError("no frames passed the datum quality gate")
 
     window = cfg.window_frames()
-    use = ok.head(window)
+    start, end = cfg.frame_bounds()
+    bounded = ok
+    if start is not None:
+        bounded = bounded[bounded.frame_id >= start]
+    if end is not None:
+        bounded = bounded[bounded.frame_id <= end]
+    if bounded.empty:
+        raise RuntimeError(
+            f"no frames passed the datum gate inside the selected window "
+            f"[{start}, {end}]"
+        )
+    use = bounded.head(window)
+    bounds_note = (f", bounded to ids [{start if start is not None else '…'}"
+                   f"..{end if end is not None else '…'}]"
+                   if (start is not None or end is not None) else "")
     log(f"[heightmap] window {len(use)} frames "
-        f"(requested {window}, {len(ok)} passed datum)")
+        f"(requested {window}, {len(ok)} passed datum{bounds_note})")
 
     by_id = {int(r.frame_id): r for r in use.itertuples()}
     paths = {int(Path(p).stem.split('_')[-1]): p
@@ -98,6 +112,7 @@ def run_heightmap(
 
     maps: list[Heightmap] = []
     foams: list[np.ndarray] = []
+    used_ids: list[int] = []
     t0 = time.perf_counter()
     for fid, row in by_id.items():
         if fid not in paths:
@@ -107,6 +122,7 @@ def run_heightmap(
         xyz = frame.xyz.astype(np.float64)
         proj = fit.frame.project(xyz)
         maps.append(rasterize(proj, cfg))
+        used_ids.append(fid)
         if frame.rgb is not None:
             foams.append(rasterize_scalar(proj, foam_from_rgb(frame.rgb, cfg), cfg))
     elapsed = time.perf_counter() - t0
@@ -114,6 +130,7 @@ def run_heightmap(
     stack = temporal_average(
         maps, min_frames_per_cell=cfg.section("temporal", "min_frames_per_cell")
     )
+    stack.frame_ids = np.asarray(sorted(used_ids), dtype=np.int64)
     if foams:
         # All-NaN cells are expected wherever every frame dropped out.
         with warnings.catch_warnings():
@@ -124,7 +141,7 @@ def run_heightmap(
         mean=stack.mean.z, count=stack.mean.count, variance=stack.variance,
         n_frames=stack.n_frames, lat_edges=stack.mean.lat_edges,
         fwd_edges=stack.mean.fwd_edges, cell_size=stack.mean.cell_size,
-        window=stack.window,
+        window=stack.window, frame_ids=stack.frame_ids,
     )
     if stack.foam is not None:
         arrays["foam"] = stack.foam
@@ -173,6 +190,7 @@ def load_heightmap(root: str | Path) -> TemporalStack:
             mean=mean, variance=z["variance"], n_frames=z["n_frames"],
             window=int(z["window"]),
             foam=z["foam"] if "foam" in z.files else None,
+            frame_ids=(z["frame_ids"] if "frame_ids" in z.files else None),
         )
 
 

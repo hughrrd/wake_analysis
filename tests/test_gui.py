@@ -140,7 +140,7 @@ def test_app_renders_with_no_runs(tmp_path, monkeypatch):
     assert not at.exception
     # The product header is CSS-injected markdown, not st.title.
     assert any("WAKEPIPE" in m.value for m in at.markdown)
-    assert len(at.tabs) == 3
+    assert len(at.tabs) == 4
 
 
 def test_app_lists_an_existing_run(tmp_path, monkeypatch):
