@@ -103,6 +103,39 @@ def rasterize(proj: np.ndarray, cfg: Config) -> Heightmap:
     return Heightmap(z, count, lat_edges, fwd_edges, cell)
 
 
+def rasterize_scalar(
+    proj: np.ndarray, values: np.ndarray, cfg: Config, *, reducer: str = "mean"
+) -> np.ndarray:
+    """Rasterise a per-point scalar onto the same grid as `rasterize`.
+
+    Used for foam fraction: pass a boolean per-point foam flag with
+    reducer='mean' to get the fraction of foam points in each cell. Cells with
+    no points are NaN, matching the heightmap's dropout convention.
+    """
+    lat_edges, fwd_edges, cell = grid_edges(cfg)
+    n_lat, n_fwd = len(lat_edges) - 1, len(fwd_edges) - 1
+
+    lat, fwd = proj[:, 0], proj[:, 1]
+    v = np.asarray(values, dtype=np.float64)
+    keep = (
+        (lat >= lat_edges[0]) & (lat < lat_edges[-1])
+        & (fwd >= fwd_edges[0]) & (fwd < fwd_edges[-1])
+        & np.isfinite(v)
+    )
+    out = np.full((n_fwd, n_lat), np.nan, dtype=np.float32)
+    if not keep.any():
+        return out
+
+    j = np.clip(np.floor((lat[keep] - lat_edges[0]) / cell).astype(np.int64),
+                0, n_lat - 1)
+    i = np.clip(np.floor((fwd[keep] - fwd_edges[0]) / cell).astype(np.int64),
+                0, n_fwd - 1)
+    df = pd.DataFrame({"cell": i * n_lat + j, "v": v[keep]})
+    agg = getattr(df.groupby("cell", sort=True)["v"], reducer)()
+    out.reshape(-1)[agg.index.to_numpy()] = agg.to_numpy().astype(np.float32)
+    return out
+
+
 @dataclass
 class TemporalStack:
     """Mean heightmap and per-cell temporal variance over a frame window."""

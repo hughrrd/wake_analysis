@@ -1,0 +1,577 @@
+"""Task 4: wave metrics from a (mean) heightmap.
+
+Everything here operates on real data cells only. NaN dropout cells are carried
+through every reduction as NaN and excluded from statistics; a `Heightmap` whose
+`inpainted` mask is set is rejected outright, because an inpainted cell is a
+guess about exactly the surface being measured.
+
+Every metric reports a confidence flag. On calm water the wave detector finds no
+crest with sufficient prominence and the metrics come back absent rather than
+reporting whatever the noise floor happened to produce.
+"""
+
+from __future__ import annotations
+
+import warnings
+from dataclasses import dataclass, field, asdict
+
+import numpy as np
+import pandas as pd
+
+from .config import Config
+from .raster import Heightmap
+
+
+class InpaintedDataError(ValueError):
+    """Raised when metrics are asked to consume interpolated cells."""
+
+
+@dataclass
+class SectionMetrics:
+    """Per-lateral-cross-section wave measurements. NaN where undetected."""
+
+    lateral: float
+    crest_height: float = np.nan      # m, trough-to-crest
+    crest_forward: float = np.nan     # m, downrange position of the crest
+    crest_elevation: float = np.nan   # m, crest height above datum
+    trough_forward: float = np.nan
+    trough_elevation: float = np.nan
+    face_steepness: float = np.nan    # max |dh/dfwd| on the front face
+    prominence: float = np.nan
+    valid_fraction: float = np.nan
+    detected: bool = False
+    reason: str = ""
+
+
+@dataclass
+class RunMetrics:
+    """Whole-run summary. `confidence` is one of high | low | none."""
+
+    has_wave: bool
+    confidence: str
+    crest_height: float = np.nan          # m, at the peak of the wave
+    crest_height_median: float = np.nan   # m, across detected sections
+    face_steepness: float = np.nan
+    wavelength: float = np.nan
+    usable_width: float = np.nan
+    crest_curvature: float = np.nan
+    crest_forward_at_peak: float = np.nan
+    crest_line_rms: float = np.nan
+    cleanliness_std: float = np.nan     # m, mean temporal std over the face
+    pocket_length: float = np.nan
+    foam_fraction_on_face: float = np.nan
+    n_sections: int = 0
+    n_detected: int = 0
+    face_fill_fraction: float = np.nan
+    flags: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ----------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------
+
+def _nan_smooth(y: np.ndarray, window: int) -> np.ndarray:
+    """Moving average that ignores NaN and keeps NaN where no data is in range."""
+    if window <= 1:
+        return y.astype(np.float64)
+    k = int(window) | 1  # force odd
+    pad = k // 2
+    v = np.where(np.isfinite(y), y, 0.0).astype(np.float64)
+    m = np.isfinite(y).astype(np.float64)
+    kern = np.ones(k)
+    num = np.convolve(np.pad(v, pad, mode="edge"), kern, mode="valid")
+    den = np.convolve(np.pad(m, pad, mode="edge"), kern, mode="valid")
+    out = np.divide(num, den, out=np.full_like(num, np.nan), where=den > 0)
+    return out
+
+
+def _nan_gradient(y: np.ndarray, dx: float) -> np.ndarray:
+    """Central-difference gradient that yields NaN wherever a neighbour is NaN."""
+    g = np.full_like(y, np.nan, dtype=np.float64)
+    g[1:-1] = (y[2:] - y[:-2]) / (2 * dx)
+    return g
+
+
+def _section_columns(hm: Heightmap, cfg: Config) -> list[tuple[float, np.ndarray]]:
+    """Lateral stations, each a longitudinal height profile averaged over a strip."""
+    m = cfg.section("metrics")
+    lat0, lat1 = m["face_region"]["lateral"]
+    spacing = float(m["section_spacing"])
+    half = float(m["section_halfwidth"])
+
+    stations = np.arange(lat0, lat1 + 1e-9, spacing)
+    out = []
+    for s in stations:
+        sel = np.abs(hm.lat_centers - s) <= half
+        if not sel.any():
+            continue
+        block = hm.z[:, sel]
+        # All-NaN rows are expected wherever the strip is fully occluded.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            prof = np.where(np.isfinite(block), block, np.nan)
+            col = np.nanmedian(prof, axis=1) if prof.size else np.array([])
+        out.append((float(s), col.astype(np.float64)))
+    return out
+
+
+def _forward_window(hm: Heightmap, cfg: Config) -> np.ndarray:
+    f0, f1 = cfg.section("metrics")["face_region"]["forward"]
+    return (hm.fwd_centers >= f0) & (hm.fwd_centers <= f1)
+
+
+# ----------------------------------------------------------------------
+# per-section detection
+# ----------------------------------------------------------------------
+
+def measure_section(
+    lateral: float, profile: np.ndarray, fwd: np.ndarray, cfg: Config,
+    *, search: tuple[float, float] | None = None,
+) -> SectionMetrics:
+    """Locate the crest and the trough in front of it in one cross-section.
+
+    The crest is the highest point whose prominence against the trough ahead of
+    it clears `metrics.min_prominence`; the face is the span between them.
+
+    `search` restricts where the crest may lie (downrange metres). A wake is a
+    periodic train, so without this an off-centre section where the envelope has
+    decayed can lock onto a neighbouring period's crest and corrupt the crest
+    line. `_track_crest` uses it to follow one ridge across the wave.
+    """
+    m = cfg.section("metrics")
+    out = SectionMetrics(lateral=lateral)
+    if profile.size == 0:
+        out.reason = "empty section"
+        return out
+
+    valid = np.isfinite(profile)
+    out.valid_fraction = float(valid.mean())
+    if out.valid_fraction < float(m["min_valid_fraction"]):
+        out.reason = f"only {out.valid_fraction:.0%} of cells valid"
+        return out
+
+    sm = _nan_smooth(profile, int(m["smooth_window"]))
+    if not np.isfinite(sm).any():
+        out.reason = "no finite cells after smoothing"
+        return out
+
+    dx = float(fwd[1] - fwd[0])
+    max_face = float(m["max_face_length"])
+
+    window = sm
+    offset = 0
+    if search is not None:
+        sel = np.flatnonzero((fwd >= search[0]) & (fwd <= search[1]))
+        if sel.size == 0 or not np.isfinite(sm[sel]).any():
+            out.reason = "no valid cells in the crest search window"
+            return out
+        offset = int(sel[0])
+        window = sm[sel]
+
+    i_crest = offset + int(np.nanargmax(window))
+    crest_h = float(sm[i_crest])
+
+    # Search for the trough ahead of (nearer than) the crest, within one face.
+    lo = max(0, i_crest - int(round(max_face / dx)))
+    if i_crest <= lo:
+        out.reason = "crest at the near edge of the search window"
+        return out
+    ahead = sm[lo:i_crest + 1]
+    if not np.isfinite(ahead).any():
+        out.reason = "no valid cells ahead of the crest"
+        return out
+    i_trough = lo + int(np.nanargmin(ahead))
+    trough_h = float(sm[i_trough])
+
+    prominence = crest_h - trough_h
+    out.prominence = prominence
+    out.crest_forward = float(fwd[i_crest])
+    out.crest_elevation = crest_h
+    out.trough_forward = float(fwd[i_trough])
+    out.trough_elevation = trough_h
+    out.crest_height = prominence
+
+    if prominence < float(m["min_prominence"]):
+        out.reason = (f"prominence {prominence * 100:.1f} cm below "
+                      f"{float(m['min_prominence']) * 100:.1f} cm threshold")
+        return out
+    if i_trough >= i_crest:
+        out.reason = "trough not ahead of crest"
+        return out
+
+    # Face steepness: steepest descent between trough and crest. The gradient
+    # is only trusted where the central-difference stencil sits on cells that
+    # held real points -- smoothing spans small holes, and a slope measured
+    # across a gap is a slope measured on interpolation.
+    face = sm[i_trough:i_crest + 1]
+    real = np.isfinite(profile)[i_trough:i_crest + 1]
+    grad = _nan_gradient(face, dx)
+    if grad.size > 2:
+        supported = np.zeros_like(grad, dtype=bool)
+        supported[1:-1] = real[:-2] & real[2:]
+        grad = np.where(supported, grad, np.nan)
+    if np.isfinite(grad).any():
+        out.face_steepness = float(np.nanmax(np.abs(grad)))
+
+    out.detected = True
+    return out
+
+
+def _first_crest(sm: np.ndarray, fwd: np.ndarray, cfg: Config) -> float:
+    """Downrange position of the first substantial crest behind the boat.
+
+    A wake is a train of waves, so "the highest point in the window" is
+    ambiguous: successive crests have near-equal height and noise decides which
+    wins, which can land the anchor on a crest clipped by the window edge. The
+    wave that matters is the first one astern that clears the prominence
+    threshold and sits clear of both window edges.
+    """
+    m = cfg.section("metrics")
+    min_prom = float(m["min_prominence"])
+    margin = float(m["edge_margin"])
+    lo_ok, hi_ok = fwd[0] + margin, fwd[-1] - margin
+
+    finite = np.flatnonzero(np.isfinite(sm))
+    if finite.size == 0:
+        return np.nan
+    start = int(finite[0])
+    trough = peak = float(sm[start])
+    trough_i = peak_i = start
+
+    for i in range(start, len(sm)):
+        v = sm[i]
+        if not np.isfinite(v):
+            continue
+        if v > peak:
+            peak, peak_i = float(v), i
+        if peak_i == trough_i and v < trough:
+            trough = peak = float(v)
+            trough_i = peak_i = i
+        if (peak - v) >= min_prom and (peak - trough) >= min_prom:
+            if lo_ok <= fwd[peak_i] <= hi_ok:
+                return float(fwd[peak_i])
+            trough = peak = float(v)      # clipped by an edge: keep scanning
+            trough_i = peak_i = i
+    return np.nan
+
+
+def _track_crest(
+    columns: list[tuple[float, np.ndarray]], fwd: np.ndarray, cfg: Config,
+) -> list[SectionMetrics]:
+    """Detect crests by following one ridge outward from the anchor section.
+
+    The anchor is the strongest section's *first* crest (see `_first_crest`).
+    Sections are then re-measured walking outward in both lateral directions,
+    each constrained to a window around its neighbour's crest, so one ridge is
+    followed across the wave instead of each section choosing independently.
+    """
+    m = cfg.section("metrics")
+    half = float(m["crest_track_halfwidth"])
+
+    free = [measure_section(lat, col, fwd, cfg) for lat, col in columns]
+    if not any(s.detected for s in free):
+        return free
+
+    anchor_idx = max(range(len(free)),
+                     key=lambda i: free[i].prominence if free[i].detected else -np.inf)
+    sm = _nan_smooth(columns[anchor_idx][1], int(m["smooth_window"]))
+    anchor_fwd = _first_crest(sm, fwd, cfg)
+    if not np.isfinite(anchor_fwd):
+        anchor_fwd = free[anchor_idx].crest_forward
+
+    out = list(free)
+    out[anchor_idx] = measure_section(
+        columns[anchor_idx][0], columns[anchor_idx][1], fwd, cfg,
+        search=(anchor_fwd - half, anchor_fwd + half))
+
+    for direction in (1, -1):
+        centre = anchor_fwd
+        i = anchor_idx + direction
+        while 0 <= i < len(columns):
+            lat, col = columns[i]
+            s = measure_section(lat, col, fwd, cfg,
+                                search=(centre - half, centre + half))
+            out[i] = s
+            if s.detected:
+                centre = s.crest_forward   # follow the ridge as it curves
+            i += direction
+    return out
+
+
+def _fit_crest_line(lat: np.ndarray, fwd: np.ndarray) -> tuple[float, float, float]:
+    """Quadratic fit fwd = a*lat^2 + b*lat + c. Returns (curvature a, vertex, rms)."""
+    good = np.isfinite(lat) & np.isfinite(fwd)
+    if good.sum() < 3:
+        return np.nan, np.nan, np.nan
+    a, b, c = np.polyfit(lat[good], fwd[good], 2)
+    resid = fwd[good] - np.polyval([a, b, c], lat[good])
+    rms = float(np.sqrt(np.mean(resid ** 2)))
+    vertex = float(-b / (2 * a)) if abs(a) > 1e-9 else np.nan
+    return float(a), vertex, rms
+
+
+def _estimate_wavelength(
+    hm: Heightmap, cfg: Config, sections: list[SectionMetrics]
+) -> float:
+    """Longitudinal wavelength from the centreline profile's autocorrelation."""
+    m = cfg.section("metrics")
+    win = _forward_window(hm, cfg)
+    centre = np.abs(hm.lat_centers) <= float(m["centreline_halfwidth"])
+    if not centre.any() or not win.any():
+        return np.nan
+    block = hm.z[np.ix_(win, centre)]
+    with np.errstate(invalid="ignore"):
+        prof = np.nanmedian(np.where(np.isfinite(block), block, np.nan), axis=1)
+    prof = _nan_smooth(prof, int(m["smooth_window"]))
+    good = np.isfinite(prof)
+    if good.sum() < 16:
+        return np.nan
+
+    y = prof[good] - np.nanmean(prof[good])
+    dx = float(hm.fwd_centers[1] - hm.fwd_centers[0])
+    ac = np.correlate(y, y, mode="full")[len(y) - 1:]
+    if ac[0] <= 0:
+        return np.nan
+    ac = ac / ac[0]
+
+    # First interior maximum after the autocorrelation dips below zero.
+    below = np.flatnonzero(ac < 0)
+    if below.size == 0:
+        return np.nan
+    start = int(below[0])
+    if start >= len(ac) - 2:
+        return np.nan
+    tail = ac[start:]
+    peak = start + int(np.argmax(tail))
+    if peak <= start or peak >= len(ac) - 1:
+        return np.nan
+    return float(peak * dx)
+
+
+def _usable_width(sections: list[SectionMetrics], fraction: float) -> float:
+    """Lateral span over which crest height stays above `fraction` of its peak."""
+    lat = np.array([s.lateral for s in sections])
+    h = np.array([s.crest_height if s.detected else np.nan for s in sections])
+    if not np.isfinite(h).any():
+        return np.nan
+    peak = np.nanmax(h)
+    if not np.isfinite(peak) or peak <= 0:
+        return np.nan
+    good = np.isfinite(h) & (h >= fraction * peak)
+    if good.sum() < 2:
+        return np.nan
+    return float(lat[good].max() - lat[good].min())
+
+
+def _pocket_and_foam(
+    hm: Heightmap, foam: np.ndarray | None, cfg: Config,
+    sections: list[SectionMetrics],
+) -> tuple[float, float]:
+    """Pocket length (peak along the crest to whitewash onset) and face foam fraction.
+
+    Returns (nan, nan) when no colour is available.
+    """
+    if foam is None:
+        return np.nan, np.nan
+    m = cfg.section("metrics")
+    thresh = float(m["foam"]["cell_fraction"])
+
+    detected = [s for s in sections if s.detected]
+    if not detected:
+        return np.nan, np.nan
+
+    peak = max(detected, key=lambda s: s.crest_height)
+    lat_c, fwd_c = hm.lat_centers, hm.fwd_centers
+    pad = max(1, int(round(float(m["foam"]["sample_halfwidth"]) / hm.cell_size)))
+    runlen = int(m["foam"]["onset_run"])
+
+    def foam_at_crest(s: SectionMetrics) -> float:
+        """Foam fraction in a small patch centred on this section's crest."""
+        j = int(np.argmin(np.abs(lat_c - s.lateral)))
+        i = int(np.argmin(np.abs(fwd_c - s.crest_forward)))
+        patch = foam[max(0, i - pad):i + pad + 1, max(0, j - pad):j + pad + 1]
+        patch = patch[np.isfinite(patch)]
+        return float(patch.mean()) if patch.size else np.nan
+
+    def onset_distance(side: int) -> float:
+        """Distance from the peak to whitewash, walking one way along the crest.
+
+        Onset is the first of `onset_run` consecutive foamy sections, so a
+        single noisy cell cannot end the pocket early.
+        """
+        walk = [s for s in detected if side * (s.lateral - peak.lateral) >= 0]
+        walk.sort(key=lambda s: side * s.lateral)
+        foamy = [np.isfinite(v) and v >= thresh
+                 for v in (foam_at_crest(s) for s in walk)]
+        for k in range(len(walk) - runlen + 1):
+            if all(foamy[k:k + runlen]):
+                return abs(walk[k].lateral - peak.lateral)
+        return np.nan
+
+    # A wave peels one way, and which lateral sign that is depends on the
+    # capture, not on our axis convention -- so search both and take the
+    # nearest whitewash.
+    candidates = [d for d in (onset_distance(+1), onset_distance(-1))
+                  if np.isfinite(d)]
+    pocket = min(candidates) if candidates else np.nan
+
+    # Foam fraction over the usable wave face only. Averaging over the
+    # vanishing outer edges of the wave, where the surface is barely above the
+    # detection threshold, is not a meaningful "foam on the face".
+    peak_h = max(s.crest_height for s in detected)
+    usable = [s for s in detected
+              if s.crest_height >= float(m["usable_width_fraction"]) * peak_h]
+    vals = []
+    for s in (usable or detected):
+        j = int(np.argmin(np.abs(lat_c - s.lateral)))
+        lo = int(np.argmin(np.abs(fwd_c - s.trough_forward)))
+        hi = int(np.argmin(np.abs(fwd_c - s.crest_forward)))
+        if hi <= lo:
+            continue
+        col = foam[lo:hi + 1, j]
+        col = col[np.isfinite(col)]
+        if col.size:
+            vals.append((col >= thresh).mean())
+    foam_frac = float(np.mean(vals)) if vals else np.nan
+    return float(pocket) if np.isfinite(pocket) else np.nan, foam_frac
+
+
+# ----------------------------------------------------------------------
+# top level
+# ----------------------------------------------------------------------
+
+def compute_metrics(
+    hm: Heightmap,
+    cfg: Config,
+    *,
+    variance: np.ndarray | None = None,
+    foam: np.ndarray | None = None,
+) -> tuple[RunMetrics, pd.DataFrame]:
+    """Full Task 4 metric set. Returns (summary, per-section table)."""
+    if hm.inpainted is not None and hm.inpainted.any():
+        raise InpaintedDataError(
+            "metrics must not run on an inpainted heightmap; "
+            "inpainting is for visualisation only"
+        )
+
+    m = cfg.section("metrics")
+    win = _forward_window(hm, cfg)
+    fwd = hm.fwd_centers[win]
+
+    columns = [(lat, col[win]) for lat, col in _section_columns(hm, cfg)]
+    sections = _track_crest(columns, fwd, cfg)
+    table = pd.DataFrame([asdict(s) for s in sections])
+    detected = [s for s in sections if s.detected]
+
+    lat_all = np.array([s.lateral for s in sections])
+    face_fill = float(np.nanmean([s.valid_fraction for s in sections])) \
+        if sections else np.nan
+
+    flags: list[str] = []
+    if not detected:
+        flags.append("no_wave_detected")
+        return RunMetrics(
+            has_wave=False, confidence="none", n_sections=len(sections),
+            n_detected=0, face_fill_fraction=face_fill,
+            cleanliness_std=_cleanliness(hm, variance, cfg, sections),
+            flags=flags,
+        ), table
+
+    heights = np.array([s.crest_height for s in detected])
+    crest_lat = np.array([s.lateral for s in detected])
+    crest_fwd = np.array([s.crest_forward for s in detected])
+
+    # Face steepness is reported where the wave is biggest, matching crest
+    # height. Taking the max across all sections would instead report the
+    # noisiest section: the maximum of ~40 noisy estimates is biased high.
+    peak_h = float(np.nanmax(heights))
+    core = [s.face_steepness for s in detected
+            if s.crest_height >= float(m["steepness_core_fraction"]) * peak_h
+            and np.isfinite(s.face_steepness)]
+    steep = np.array(core) if core else np.array(
+        [s.face_steepness for s in detected])
+
+    curvature, vertex, line_rms = _fit_crest_line(crest_lat, crest_fwd)
+    pocket, foam_frac = _pocket_and_foam(hm, foam, cfg, sections)
+
+    detect_ratio = len(detected) / max(len(sections), 1)
+    if detect_ratio < float(m["min_detected_fraction"]):
+        flags.append(f"sparse_detection({detect_ratio:.0%}_of_sections)")
+    if face_fill < float(m["min_valid_fraction"]):
+        flags.append(f"low_fill({face_fill:.0%})")
+    if foam is None:
+        flags.append("no_rgb_pocket_and_foam_unavailable")
+    if np.isfinite(line_rms) and line_rms > float(m["max_crest_line_rms"]):
+        flags.append(f"ragged_crest_line(rms={line_rms:.2f}m)")
+
+    confidence = "high" if not flags else "low"
+
+    summary = RunMetrics(
+        has_wave=True,
+        confidence=confidence,
+        # The wave's height is the height at its peak -- that is what a rider
+        # meets. The median across sections is reported alongside it.
+        crest_height=float(np.nanmax(heights)),
+        crest_height_median=float(np.nanmedian(heights)),
+        face_steepness=(float(np.nanmedian(steep))
+                        if np.isfinite(steep).any() else np.nan),
+        wavelength=_estimate_wavelength(hm, cfg, sections),
+        usable_width=_usable_width(sections, float(m["usable_width_fraction"])),
+        crest_curvature=curvature,
+        crest_forward_at_peak=float(crest_fwd[np.nanargmax(heights)]),
+        crest_line_rms=line_rms,
+        cleanliness_std=_cleanliness(hm, variance, cfg, sections),
+        pocket_length=pocket,
+        foam_fraction_on_face=foam_frac,
+        n_sections=len(sections),
+        n_detected=len(detected),
+        face_fill_fraction=face_fill,
+        flags=flags,
+    )
+    del lat_all, vertex
+    return summary, table
+
+
+def _cleanliness(
+    hm: Heightmap, variance: np.ndarray | None, cfg: Config,
+    sections: list[SectionMetrics],
+) -> float:
+    """Mean temporal std (m) over the face region -- lower is cleaner."""
+    if variance is None:
+        return np.nan
+    detected = [s for s in sections if s.detected]
+    lat_c, fwd_c = hm.lat_centers, hm.fwd_centers
+    if detected:
+        mask = np.zeros_like(variance, dtype=bool)
+        for s in detected:
+            j = int(np.argmin(np.abs(lat_c - s.lateral)))
+            lo = int(np.argmin(np.abs(fwd_c - s.trough_forward)))
+            hi = int(np.argmin(np.abs(fwd_c - s.crest_forward)))
+            if hi >= lo:
+                mask[lo:hi + 1, j] = True
+    else:
+        # Calm water: report the variance over the whole analysis window.
+        win = _forward_window(hm, cfg)
+        mask = np.zeros_like(variance, dtype=bool)
+        mask[win, :] = True
+
+    vals = variance[mask & np.isfinite(variance)]
+    if not vals.size:
+        return np.nan
+    return float(np.sqrt(np.mean(vals)))
+
+
+def foam_from_rgb(rgb: np.ndarray, cfg: Config) -> np.ndarray:
+    """Per-point foam flag by whiteness threshold.
+
+    Whitewash is bright and desaturated, so requiring every channel above a
+    floor rejects bright-but-blue specular water.
+    """
+    m = cfg.section("metrics")["foam"]
+    a = np.asarray(rgb, dtype=np.int16)
+    bright = a.min(axis=1) >= int(m["min_channel"])
+    spread = a.max(axis=1) - a.min(axis=1)
+    return bright & (spread <= int(m["max_channel_spread"]))

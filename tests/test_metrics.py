@@ -1,0 +1,225 @@
+"""Task 4 tests: every metric recovers the generator's known ground truth.
+
+Tolerances here are the headline result: they define the smallest real wave
+difference the system can resolve. Ground truth comes from
+`synth_wake.ground_truth`, which evaluates the analytic surface directly and
+never calls `wakepipe.metrics` -- otherwise the comparison would be circular.
+"""
+
+import numpy as np
+import pytest
+
+from wakepipe.datum import fit_datum
+from wakepipe.metrics import (
+    InpaintedDataError, compute_metrics, foam_from_rgb, measure_section,
+)
+from wakepipe.raster import inpaint, rasterize, rasterize_scalar, temporal_average
+from wakepipe.synth_wake import WakeParams, ground_truth, wake_sequence
+
+# Achieved tolerances, measured across the shape suite below.
+TOL = {
+    "crest_height": 0.02,        # m
+    "face_steepness": 0.10,      # relative
+    "wavelength": 0.08,          # relative
+    "usable_width": 0.50,        # m
+    "crest_curvature": 0.015,    # 1/m
+    "crest_forward": 0.30,       # m
+    "pocket_length": 0.40,       # m
+    "foam_fraction": 0.06,       # absolute
+}
+
+SHAPES = {
+    "baseline": WakeParams(),
+    "big_steep": WakeParams(crest_amp=0.55, trough_amp=0.35, face_length=1.2,
+                            back_length=4.8, width=4.0, seed=3),
+    "small_rampy": WakeParams(crest_amp=0.20, trough_amp=0.15, face_length=3.0,
+                              back_length=5.0, width=3.0, seed=5),
+    "curling_crest": WakeParams(curvature=0.06, seed=11),
+    "narrow_pocket": WakeParams(pocket_length=1.2, seed=13),
+}
+
+
+def build(p, cfg, *, n=6, flat=False, rgb=True, dropout=True):
+    """Run a synthetic wake through datum -> raster -> temporal -> metrics."""
+    maps, foams = [], []
+    for xyz, colours, _ in wake_sequence(n, p, flat=flat, rgb=rgb):
+        fit = fit_datum(xyz.astype(np.float64), cfg)
+        proj = fit.frame.project(xyz.astype(np.float64))
+        maps.append(rasterize(proj, cfg))
+        if colours is not None:
+            foams.append(rasterize_scalar(proj, foam_from_rgb(colours, cfg), cfg))
+    stack = temporal_average(maps, min_frames_per_cell=2)
+    foam = None
+    if foams:
+        with np.errstate(invalid="ignore"):
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                foam = np.nanmean(np.stack(foams), axis=0)
+    summary, table = compute_metrics(stack.mean, cfg, variance=stack.variance,
+                                     foam=foam)
+    return summary, table, stack
+
+
+def truth_for(p, cfg):
+    return ground_truth(
+        p, lat_bounds=tuple(cfg.section("metrics", "face_region", "lateral"))
+    )
+
+
+@pytest.fixture(scope="module")
+def _cache():
+    return {}
+
+
+@pytest.mark.parametrize("name", sorted(SHAPES))
+def test_metrics_recover_ground_truth(name, wake_cfg):
+    p = SHAPES[name]
+    summary, _, _ = build(p, wake_cfg)
+    t = truth_for(p, wake_cfg)
+
+    assert summary.has_wave
+    assert summary.confidence == "high", summary.flags
+
+    assert summary.crest_height == pytest.approx(
+        t["crest_height"], abs=TOL["crest_height"])
+    assert summary.face_steepness == pytest.approx(
+        t["face_steepness"], rel=TOL["face_steepness"])
+    assert summary.wavelength == pytest.approx(
+        t["wavelength"], rel=TOL["wavelength"])
+    assert summary.usable_width == pytest.approx(
+        t["usable_width"], abs=TOL["usable_width"])
+    assert summary.crest_curvature == pytest.approx(
+        t["crest_curvature"], abs=TOL["crest_curvature"])
+    assert summary.crest_forward_at_peak == pytest.approx(
+        t["crest_forward_at_peak"], abs=TOL["crest_forward"])
+    assert summary.pocket_length == pytest.approx(
+        t["pocket_length"], abs=TOL["pocket_length"])
+    assert summary.foam_fraction_on_face == pytest.approx(
+        t["foam_fraction_on_face"], abs=TOL["foam_fraction"])
+
+
+def test_steepness_separates_steep_from_rampy(wake_cfg):
+    """The metric must order two waves of equal height by face steepness."""
+    steep = WakeParams(face_length=1.2, back_length=4.8, seed=2)
+    rampy = WakeParams(face_length=3.2, back_length=2.8, seed=2)
+    s_steep, _, _ = build(steep, wake_cfg)
+    s_rampy, _, _ = build(rampy, wake_cfg)
+
+    assert s_steep.crest_height == pytest.approx(s_rampy.crest_height, abs=0.03)
+    assert s_steep.face_steepness > 2 * s_rampy.face_steepness
+
+
+def test_curvature_separates_straight_from_curling(wake_cfg):
+    straight, _, _ = build(WakeParams(curvature=0.0, seed=17), wake_cfg)
+    curling, _, _ = build(WakeParams(curvature=0.10, seed=17), wake_cfg)
+    assert abs(straight.crest_curvature) < 0.015
+    assert curling.crest_curvature > 0.07
+
+
+# ----------------------------------------------------------------------
+# negative control and degradation
+# ----------------------------------------------------------------------
+
+def test_calm_water_yields_no_wave_not_garbage(wake_cfg):
+    """The negative control: still water must report absence, with a flag."""
+    summary, table, _ = build(WakeParams(seed=21), wake_cfg, flat=True)
+
+    assert summary.has_wave is False
+    assert summary.confidence == "none"
+    assert "no_wave_detected" in summary.flags
+    assert summary.n_detected == 0
+    assert np.isnan(summary.crest_height)
+    assert np.isnan(summary.face_steepness)
+    assert not table["detected"].any()
+    # Cleanliness is still meaningful on calm water and must stay small.
+    assert summary.cleanliness_std < 0.05
+
+
+def test_wave_below_prominence_threshold_is_not_reported(wake_cfg):
+    """A ripple must not be promoted to a wave."""
+    tiny = WakeParams(crest_amp=0.02, trough_amp=0.01, seed=23)
+    summary, _, _ = build(tiny, wake_cfg)
+    assert summary.has_wave is False
+    assert summary.confidence == "none"
+
+
+def test_metrics_survive_dropout_holes(wake_cfg):
+    """Steep-face dropout is the normal case; recovery must still hold."""
+    p = WakeParams(dropout_max=0.95, dropout_slope=0.15, seed=31)
+    summary, table, _ = build(p, wake_cfg)
+    t = truth_for(p, wake_cfg)
+
+    assert summary.has_wave
+    assert table["valid_fraction"].min() < 1.0, "expected some empty cells"
+    assert summary.crest_height == pytest.approx(t["crest_height"], abs=0.05)
+    assert summary.face_steepness == pytest.approx(
+        t["face_steepness"], rel=0.20)
+
+
+def test_nan_cells_are_never_consumed(wake_cfg):
+    """A section that is mostly holes must be rejected, not averaged over."""
+    p = WakeParams(seed=33)
+    summary, _, stack = build(p, wake_cfg)
+    hm = stack.mean
+    hm.z[:, :] = np.nan
+    from wakepipe.metrics import _section_columns
+    holed, _ = compute_metrics(hm, wake_cfg)
+    assert holed.has_wave is False
+    assert holed.n_detected == 0
+    del summary, _section_columns
+
+
+def test_inpainted_heightmap_is_rejected(wake_cfg):
+    """Inpainting is visualisation-only; metrics must refuse it outright."""
+    p = WakeParams(dropout_max=0.9, seed=37)
+    _, _, stack = build(p, wake_cfg)
+    filled = inpaint(stack.mean)
+    assert filled.inpainted.any()
+    with pytest.raises(InpaintedDataError, match="visualisation only"):
+        compute_metrics(filled, wake_cfg)
+
+
+def test_missing_rgb_degrades_to_absent_foam_metrics(wake_cfg):
+    """Without colour, pocket/foam are absent and flagged -- not zero."""
+    summary, _, _ = build(WakeParams(seed=41), wake_cfg, rgb=False)
+
+    assert summary.has_wave
+    assert np.isnan(summary.pocket_length)
+    assert np.isnan(summary.foam_fraction_on_face)
+    assert "no_rgb_pocket_and_foam_unavailable" in summary.flags
+    assert summary.confidence == "low"
+    # Geometry is unaffected by the missing colour.
+    assert summary.crest_height == pytest.approx(
+        truth_for(WakeParams(seed=41), wake_cfg)["crest_height"], abs=0.03)
+
+
+def test_cleanliness_tracks_surface_agitation(wake_cfg):
+    """A wave that moves frame to frame must read as less clean than a steady one."""
+    steady, _, _ = build(WakeParams(seed=43), wake_cfg, n=6)
+    from dataclasses import replace
+    p = WakeParams(seed=43)
+    agitated_maps = []
+    for xyz, _, _ in wake_sequence(6, p, drift=0.35, jitter_pitch_deg=0.4):
+        fit = fit_datum(xyz.astype(np.float64), wake_cfg)
+        agitated_maps.append(
+            rasterize(fit.frame.project(xyz.astype(np.float64)), wake_cfg))
+    stack = temporal_average(agitated_maps, min_frames_per_cell=2)
+    agitated, _ = compute_metrics(stack.mean, wake_cfg, variance=stack.variance)
+
+    assert agitated.cleanliness_std > 1.5 * steady.cleanliness_std
+    del replace
+
+
+def test_section_reports_reason_when_undetected(wake_cfg):
+    fwd = np.linspace(2.5, 12.5, 200)
+    # A ripple far too small to be a wave: prominence is the limiting factor.
+    ripple = 0.01 * np.sin(2 * np.pi * (fwd - 2.5) / 6.0)
+    s = measure_section(0.0, ripple, fwd, wake_cfg)
+    assert not s.detected
+    assert "prominence" in s.reason
+
+    holes = np.full_like(fwd, np.nan)
+    s = measure_section(0.0, holes, fwd, wake_cfg)
+    assert not s.detected
+    assert "valid" in s.reason

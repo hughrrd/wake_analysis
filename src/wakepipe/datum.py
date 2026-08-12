@@ -135,7 +135,10 @@ def _build_frame(n: np.ndarray, d: float, forward_hint: np.ndarray) -> PlaneFram
             "forward axis is parallel to the plane normal; check capture.forward_axis"
         )
     f /= norm
-    lat = np.cross(n, f)
+    # cross(forward, up) -- not cross(up, forward). The ZED IMAGE frame is
+    # left-handed (Y down), so the latter yields a port-positive lateral axis.
+    # Lateral is starboard-positive here, matching camera +X.
+    lat = np.cross(f, n)
     lat /= np.linalg.norm(lat)
     return PlaneFrame(normal=n, d=float(d), forward=f, lateral=lat)
 

@@ -19,6 +19,10 @@ convert:
   # fewer than min_points_per_frame points are recorded in the manifest with
   # ok=false and skipped by later stages.
   min_points_per_frame: 100000
+  # Frames shorter than this fraction of the capture's median point count are
+  # flagged as truncated. The absolute floor above misses a frame that is cut
+  # partway through but still large (capture frame 396: 776k vs 1.58M median).
+  min_points_fraction: 0.6
   batch_bytes: 268435456   # 256 MB CSV read block
 
 datum:
@@ -52,3 +56,36 @@ temporal:
   window_seconds: null
   # Cells needing at least this many contributing frames to be valid.
   min_frames_per_cell: 3
+
+metrics:
+  # Region searched for the wave. Sections outside this are not measured.
+  face_region:
+    forward: [2.0, 12.0]
+    lateral: [-6.0, 6.0]
+  section_spacing: 0.25      # m between lateral cross-sections
+  section_halfwidth: 0.15    # m lateral averaging per section
+  centreline_halfwidth: 1.0  # m, for the wavelength autocorrelation
+  smooth_window: 5           # cells, longitudinal smoothing (NaN-aware)
+  max_face_length: 6.0       # m, how far ahead of a crest to look for its trough
+  min_valid_fraction: 0.5    # per section, real (non-NaN) cells required
+  min_prominence: 0.08       # m, trough-to-crest below this is not a wave
+  min_detected_fraction: 0.4 # fraction of sections that must detect a crest
+  max_crest_line_rms: 0.60   # m, quadratic fit residual before flagging
+  usable_width_fraction: 0.5 # width where crest height >= this * peak
+  # A wake is a periodic train, so an off-centre section can lock onto the
+  # neighbouring period's crest. Sections are measured by following one ridge
+  # outward from the strongest, each constrained to this window (m) around its
+  # neighbour's crest. Keep below half the expected wavelength.
+  crest_track_halfwidth: 1.5
+  # Face steepness is reported over sections whose crest height is at least
+  # this fraction of the peak -- i.e. where the wave actually is.
+  steepness_core_fraction: 0.8
+  # A crest this close to either end of the forward window is clipped, so its
+  # face or back is not fully visible; the anchor skips it.
+  edge_margin: 1.0
+  foam:
+    min_channel: 170         # all RGB channels at/above this -> bright
+    max_channel_spread: 45   # and desaturated (max-min channel) -> whitewash
+    cell_fraction: 0.5       # cell counts as foam at/above this foam fraction
+    sample_halfwidth: 0.15   # m, patch sampled around a crest for foam
+    onset_run: 3             # consecutive foamy sections needed to end the pocket

@@ -139,6 +139,7 @@ def convert(
     unit_scale: float = 1e-3,
     voxel_size: float | None = 0.02,
     min_points_per_frame: int = 100_000,
+    min_points_fraction: float = 0.6,
     block_size: int = 256 << 20,
     max_frames: int | None = None,
     progress=None,
@@ -183,6 +184,21 @@ def convert(
 
     elapsed = time.perf_counter() - t0
     df = pd.DataFrame([asdict(r) for r in records])
+
+    # A frame truncated mid-write can still clear the absolute floor -- the real
+    # capture's frame 396 holds 776k points against a ~1.58M norm. Flag frames
+    # that are short *relative to the capture*, and record why.
+    if len(df) > 2 and min_points_fraction:
+        median_n = float(df["n_points"].median())
+        cutoff = median_n * float(min_points_fraction)
+        short = df["n_points"] < cutoff
+        for i in df.index[short]:
+            n = int(df.at[i, "n_points"])
+            df.at[i, "ok"] = False
+            note = (f"truncated: {n:,} points is "
+                    f"{n / median_n:.0%} of the {median_n:,.0f} median")
+            existing = df.at[i, "reason"]
+            df.at[i, "reason"] = f"{existing}; {note}" if existing else note
 
     # Bytes consumed. For a truncated run this is estimated from the file's
     # mean row length, which is what makes a partial run extrapolate to a

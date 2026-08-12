@@ -54,6 +54,7 @@ def cmd_convert(args) -> int:
         unit_scale=cfg.unit_scale,
         voxel_size=voxel,
         min_points_per_frame=cfg.section("convert", "min_points_per_frame"),
+        min_points_fraction=cfg.section("convert", "min_points_fraction"),
         block_size=cfg.section("convert", "batch_bytes"),
         max_frames=args.max_frames,
         progress=progress if args.log_every else None,
