@@ -43,6 +43,17 @@ python3.12 -m venv .venv
 .venv/bin/pip install -e ".[dev,viz,gui]"
 ```
 
+> **Note (Homebrew Python):** some builds (observed on Homebrew 3.12.13) skip
+> the underscore-prefixed `.pth` files pip writes for editable installs, which
+> silently breaks `import wakepipe`. If that happens, add a plainly-named path
+> file once — pip reinstalls will not remove it:
+>
+> ```bash
+> echo "$(pwd)/src" > .venv/lib/python3.12/site-packages/wakepipe-src.pth
+> ```
+>
+> The test suite is immune either way (`pythonpath = ["src"]` in pyproject).
+
 ### GUI
 
 ```bash

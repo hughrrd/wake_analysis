@@ -2,7 +2,8 @@
 
 A thin orchestration layer: every computation lives in the package, the app only
 collects parameters, launches `wakepipe.runner` as a separate process, and
-displays what the run wrote to disk.
+displays what the run wrote to disk. Presentation (theme, pills, cards, styled
+tables) lives in `gui_theme`; nothing in this file computes pipeline results.
 
 Launch with `wakepipe gui`, or `streamlit run app.py`.
 """
@@ -23,6 +24,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 # Absolute imports, not relative: Streamlit executes this file as a top-level
 # script, where a relative import has no parent package.
+from wakepipe import gui_theme as ui  # noqa: E402
 from wakepipe.config import DEFAULT_CONFIG_PATH, load_config  # noqa: E402
 from wakepipe.pipeline import load_heightmap  # noqa: E402
 from wakepipe.runner import (  # noqa: E402
@@ -36,19 +38,10 @@ PROCESSED = Path("data/processed")
 CONFIGS = Path("configs")
 REPORTS = Path("reports")
 
-_STATUS_ICON = {
-    "pending": "⬜", "running": "🔄", "complete": "✅",
-    "failed": "❌", "skipped": "⏭️", "partial": "🟨",
-}
-
 
 # ----------------------------------------------------------------------
 # helpers
 # ----------------------------------------------------------------------
-
-def _icon(status: str) -> str:
-    return _STATUS_ICON.get(status, "❔")
-
 
 def _human_size(path: Path) -> str:
     try:
@@ -89,19 +82,23 @@ def _metrics(run_dir: Path) -> dict:
 
 
 def _num(v) -> float:
-    """Numeric cell value, or NaN so the table shows a blank instead of 'None'."""
+    """Numeric cell value, or NaN so the grid shows a blank instead of 'None'."""
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         return float(v)
     return float("nan")
 
 
-def _wave_badge(m: dict) -> str:
-    if not m:
-        return "—"
-    if not m.get("has_wave"):
-        return "⚠️ no wave"
-    return {"high": "✅ wave (high)", "low": "🟨 wave (low)"}.get(
-        m.get("confidence"), "wave")
+def _fmt(v, digits: int = 3, scale: float = 1.0) -> str:
+    """Monospace-table/card formatting; '—' for absent values."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool) \
+            and np.isfinite(v):
+        return f"{v * scale:.{digits}f}"
+    return "—"
+
+
+def _wave_pill_or_dash(m: dict) -> str:
+    """Wave verdict pill for the runs table; a quiet dash when no metrics."""
+    return ui.wave_pill(m) if m else "—"
 
 
 # ----------------------------------------------------------------------
@@ -109,8 +106,7 @@ def _wave_badge(m: dict) -> str:
 # ----------------------------------------------------------------------
 
 def tab_new_run() -> None:
-    st.subheader("New run")
-
+    ui.section(st, "Source")
     source = st.text_input(
         "Source point cloud (.xyz)",
         value=st.session_state.get("last_source", ""),
@@ -121,9 +117,11 @@ def tab_new_run() -> None:
     src_path = Path(source) if source else None
     if source:
         if src_path.exists():
-            st.caption(f"✅ found — {_human_size(src_path)}")
+            st.markdown(
+                f'{ui.pill("found", "ok")} <span class="wp-mono wp-dim">'
+                f'{_human_size(src_path)}</span>', unsafe_allow_html=True)
         else:
-            st.error(f"Not found: {source}")
+            ui.alert(st, f"Not found: {source}", "bad")
 
     col1, col2 = st.columns(2)
     with col1:
@@ -139,19 +137,20 @@ def tab_new_run() -> None:
     try:
         cfg = load_config(base_path)
     except Exception as exc:  # noqa: BLE001
-        st.error(f"Could not load config: {exc}")
+        ui.alert(st, f"Could not load config: {exc}", "bad")
         return
     overrides = json.loads(json.dumps(cfg.data))  # deep copy
 
-    st.markdown("**Key parameters** — edit before running; the effective config "
-                "is saved with the run.")
-    c1, c2, c3 = st.columns(3)
-    with c1:
+    ui.section(st, "Parameters — saved with the run")
+    left, right = st.columns(2)
+    with left:
+        st.caption("Capture & processing")
         fps_known = st.checkbox(
             "Frame rate known", value=cfg.fps is not None,
             help="The ZED .xyz export carries no timestamps. Without fps, "
                  "averaging windows must be expressed in frames.")
-        fps = st.number_input("fps", 1.0, 240.0, float(cfg.fps or 30.0), 1.0,
+        fps = st.number_input("Frame rate (fps)", 1.0, 240.0,
+                              float(cfg.fps or 30.0), 1.0,
                               disabled=not fps_known)
         _deep_set(overrides, ("capture", "fps"), fps if fps_known else None)
 
@@ -161,7 +160,6 @@ def tab_new_run() -> None:
         _deep_set(overrides, ("temporal", "window_frames"), int(window))
         _deep_set(overrides, ("temporal", "window_seconds"), None)
 
-    with c2:
         cell = st.number_input(
             "Grid cell size (m)", 0.01, 0.50,
             float(cfg.section("raster", "cell_size")), 0.01, format="%.3f")
@@ -179,26 +177,26 @@ def tab_new_run() -> None:
             help="Convert only the first N frames, for a quick slice.")
 
     roi = cfg.section("datum", "roi")
-    with c3:
+    with right:
         st.caption("Datum ROI — the plane is fit to undisturbed water only")
-        lat_ex = st.number_input("lateral_exclude (m)", 0.0, 30.0,
+        lat_ex = st.number_input("Lateral exclude (m)", 0.0, 30.0,
                                  float(roi["lateral_exclude"]), 0.5,
                                  help="Mask out |lateral| below this: the wake.")
-        lat_max = st.number_input("lateral_max (m)", 0.5, 40.0,
+        lat_max = st.number_input("Lateral max (m)", 0.5, 40.0,
                                   float(roi["lateral_max"]), 0.5)
-        fwd_min = st.number_input("forward_min (m)", 0.0, 40.0,
+        fwd_min = st.number_input("Forward min (m)", 0.0, 40.0,
                                   float(roi["forward_min"]), 0.5)
-        fwd_max = st.number_input("forward_max (m)", 0.5, 60.0,
+        fwd_max = st.number_input("Forward max (m)", 0.5, 60.0,
                                   float(roi["forward_max"]), 0.5)
     for key, val in (("lateral_exclude", lat_ex), ("lateral_max", lat_max),
                      ("forward_min", fwd_min), ("forward_max", fwd_max)):
         _deep_set(overrides, ("datum", "roi", key), float(val))
 
     if lat_ex >= lat_max:
-        st.warning("lateral_exclude must be below lateral_max, or the datum ROI "
+        st.warning("Lateral exclude must be below lateral max, or the datum ROI "
                    "is empty and the fit falls back to the whole cloud.")
     if fwd_min >= fwd_max:
-        st.warning("forward_min must be below forward_max.")
+        st.warning("Forward min must be below forward max.")
 
     with st.expander("Effective config"):
         st.code(yaml.safe_dump(overrides, sort_keys=False), language="yaml")
@@ -213,7 +211,7 @@ def tab_new_run() -> None:
     disabled = bool(active) or not run_name or (
         not skip_convert and (not source or not (src_path and src_path.exists())))
 
-    if st.button("▶ Run pipeline", type="primary", disabled=disabled):
+    if st.button("Run pipeline", type="primary", disabled=disabled):
         run_dir.mkdir(parents=True, exist_ok=True)
         write_config_snapshot(run_dir, overrides)
         state = RunState(name=run_name, source=str(src_path or ""),
@@ -236,36 +234,32 @@ def tab_new_run() -> None:
 def _render_progress(run_dir: Path, run_name: str) -> None:
     """Poll the run's state file and log. Runs on a timer, off the main thread."""
     st.divider()
-    st.markdown(f"### Run `{run_name}`")
     try:
         state = load_or_infer(run_dir)
     except Exception as exc:  # noqa: BLE001
-        st.error(f"Could not read run state: {exc}")
+        ui.alert(st, f"Could not read run state: {exc}", "bad")
         return
 
-    st.progress(state.progress, text=f"{state.done_stages}/{len(state.stages)} stages")
+    st.markdown(
+        f'<h3 style="margin-bottom:0">Run <span class="wp-mono">{run_name}'
+        f'</span> &nbsp;{ui.pill(state.status)}</h3>', unsafe_allow_html=True)
 
-    cols = st.columns(len(state.stages))
-    for col, stage in zip(cols, state.stages):
-        with col:
-            took = f"{stage.elapsed_s:.1f}s" if stage.elapsed_s else ""
-            st.metric(f"{_icon(stage.status)} {stage.name}", stage.status, took)
+    ui.stage_tracker(st, state.stages)
 
     if state.status == FAILED:
-        st.error(f"Run failed — {state.error}")
-        failed = next((s for s in state.stages if s.status == FAILED), None)
-        if failed and failed.error:
-            st.caption("The run is marked failed; later stages did not execute.")
+        ui.alert(st, f"Run failed — {state.error}. Later stages did not "
+                     "execute.", "bad")
     elif state.status == COMPLETE:
-        st.success(f"Run complete in "
-                   f"{sum(s.elapsed_s or 0 for s in state.stages):.1f}s total")
+        total = sum(s.elapsed_s or 0 for s in state.stages)
+        ui.alert(st, f"Run complete in {total:.1f}s total.", "ok")
         m = _metrics(run_dir)
         if m:
-            st.markdown(f"**Result:** {_wave_badge(m)}")
+            st.markdown(f"**Result:** {ui.wave_pill(m)}",
+                        unsafe_allow_html=True)
 
-    log = tail(run_dir / LOG_FILE)
-    st.text_area("Log", value=log or "(waiting for output…)", height=320,
-                 key=f"log_{run_name}")
+    with st.expander("Log", expanded=False):
+        st.code(tail(run_dir / LOG_FILE) or "(waiting for output…)",
+                language=None)
 
     if state.status in (COMPLETE, FAILED):
         if st.button("Clear", key=f"clear_{run_name}"):
@@ -278,54 +272,59 @@ def _render_progress(run_dir: Path, run_name: str) -> None:
 # ----------------------------------------------------------------------
 
 def tab_runs() -> None:
-    st.subheader("Runs")
     runs = discover_runs(PROCESSED)
     if not runs:
         st.info(f"No runs found under `{PROCESSED}`. Create one in **New Run**.")
         return
 
-    rows = []
-    for r in runs:
-        h = r.headline
-        rows.append({
-            "run": r.name,
-            "status": f"{_icon(r.status)} {r.status}",
-            "wave": _wave_badge(h),
-            "crest height (m)": _num(h.get("crest_height")),
-            "steepness": _num(h.get("face_steepness")),
-            "pocket (m)": _num(h.get("pocket_length")),
-            "cleanliness (mm)": _num(h.get("cleanliness_std")) * 1000,
-            "updated": r.updated_at,
-        })
-    table = pd.DataFrame(rows)
-    event = st.dataframe(
-        table, hide_index=True, width="stretch",
-        on_select="rerun", selection_mode="single-row",
-        column_config={
-            "crest height (m)": st.column_config.NumberColumn(format="%.3f"),
-            "steepness": st.column_config.NumberColumn(format="%.3f"),
-            "pocket (m)": st.column_config.NumberColumn(format="%.2f"),
-            "cleanliness (mm)": st.column_config.NumberColumn(format="%.1f"),
-        },
+    # Styled HTML table, not st.dataframe: the canvas grid renders absent
+    # numerics as a literal "None" and cannot show status pills.
+    ui.table(
+        st,
+        ["run", "status", "wave", "crest height (m)", "steepness",
+         "pocket (m)", "cleanliness (mm)", "updated"],
+        [[r.name, ui.pill(r.status), _wave_pill_or_dash(r.headline),
+          _fmt(r.headline.get("crest_height")),
+          _fmt(r.headline.get("face_steepness")),
+          _fmt(r.headline.get("pocket_length"), 2),
+          _fmt(r.headline.get("cleanliness_std"), 1, 1000.0),
+          r.updated_at]
+         for r in runs],
+        num_cols={3, 4, 5, 6},
     )
 
-    picked = event.selection.rows if event and event.selection else []
-    name = table.iloc[picked[0]]["run"] if picked else st.selectbox(
-        "Or choose a run", [r.name for r in runs])
+    name = st.selectbox("Select a run", [r.name for r in runs])
     _render_run_detail(PROCESSED / name, name)
 
 
 def _render_run_detail(run_dir: Path, name: str) -> None:
     st.divider()
-    st.markdown(f"### `{name}`")
     state = load_or_infer(run_dir)
     m = _metrics(run_dir)
 
+    st.markdown(
+        f'<h3><span class="wp-mono">{name}</span> &nbsp;{ui.pill(state.status)}'
+        f' {ui.wave_pill(m) if m else ""}</h3>', unsafe_allow_html=True)
+
     if m and not m.get("has_wave"):
-        st.warning(f"**No wave detected** — confidence `{m.get('confidence')}`. "
-                   "Geometric metrics are absent by design, not zero.")
-    for flag in (m.get("flags") or []):
-        st.caption(f"⚑ {flag}")
+        st.warning("**No wave detected** — geometric metrics are absent by "
+                   "design, not zero.")
+    if m.get("flags"):
+        st.markdown(" ".join(ui.pill(f, "warn") for f in m["flags"]),
+                    unsafe_allow_html=True)
+
+    # Headline metric cards.
+    if m:
+        ui.cards(st, [
+            ui.card("Crest height", _fmt(m.get("crest_height")), "m",
+                    sub=ui.pill(m.get("confidence", "—"))),
+            ui.card("Face steepness", _fmt(m.get("face_steepness"))),
+            ui.card("Wavelength", _fmt(m.get("wavelength"), 2), "m"),
+            ui.card("Usable width", _fmt(m.get("usable_width"), 2), "m"),
+            ui.card("Pocket length", _fmt(m.get("pocket_length"), 2), "m"),
+            ui.card("Cleanliness", _fmt(m.get("cleanliness_std"), 1, 1000.0),
+                    "mm"),
+        ])
 
     report = _report_path(name)
     if report.exists():
@@ -335,24 +334,23 @@ def _render_run_detail(run_dir: Path, name: str) -> None:
 
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown("**Metrics**")
+        ui.section(st, "Metrics")
         if m:
             show = {k: v for k, v in m.items()
                     if k not in ("flags", "run") and not isinstance(v, list)}
-            # Values mix str, bool, float and None; render them as text so
-            # Arrow gets a single homogeneous column.
-            st.dataframe(
-                pd.DataFrame({"metric": list(show),
-                              "value": [_show(v) for v in show.values()]}),
-                hide_index=True, width="stretch", height=430)
+            ui.table(st, ["metric", "value"],
+                     [[k, _show(v)] for k, v in show.items()], num_cols={1})
         else:
             st.caption("metrics.json not present.")
     with c2:
-        st.markdown("**Stages**")
-        st.dataframe(pd.DataFrame([
-            {"stage": s.name, "status": f"{_icon(s.status)} {s.status}",
-             "elapsed (s)": s.elapsed_s, "error": s.error}
-            for s in state.stages]), hide_index=True, width="stretch")
+        ui.section(st, "Stages")
+        ui.table(
+            st, ["stage", "status", "elapsed (s)", "error"],
+            [[s.name, ui.pill(s.status),
+              f"{s.elapsed_s:.2f}" if s.elapsed_s is not None else "—",
+              s.error or "—"] for s in state.stages],
+            num_cols={2},
+        )
         if state.inferred:
             st.caption("State inferred from files on disk (run predates the GUI).")
 
@@ -360,12 +358,13 @@ def _render_run_detail(run_dir: Path, name: str) -> None:
     if dat.exists():
         with st.expander("Datum diagnostics"):
             d = pd.read_parquet(dat)
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric("residual RMS (median)",
-                      f"{d.residual_rms.median() * 1000:.1f} mm")
-            k2.metric("inlier fraction", f"{d.inlier_fraction.median():.2f}")
-            k3.metric("camera height", f"{d.camera_height.median():.3f} m")
-            k4.metric("frames flagged", f"{int((~d.ok).sum())}/{len(d)}")
+            ui.cards(st, [
+                ui.card("Residual RMS", f"{d.residual_rms.median() * 1000:.1f}",
+                        "mm"),
+                ui.card("Inlier fraction", f"{d.inlier_fraction.median():.2f}"),
+                ui.card("Camera height", f"{d.camera_height.median():.3f}", "m"),
+                ui.card("Frames flagged", f"{int((~d.ok).sum())}/{len(d)}"),
+            ])
             st.line_chart(d.set_index("frame_id")[["residual_rms",
                                                    "inlier_fraction"]])
             st.dataframe(d.head(200), hide_index=True, width="stretch")
@@ -373,8 +372,9 @@ def _render_run_detail(run_dir: Path, name: str) -> None:
     sections = run_dir / "metrics.csv"
     if sections.exists():
         with st.expander("Per-section metrics"):
-            st.dataframe(pd.read_csv(sections), hide_index=True,
-                         width="stretch")
+            # All-string cells: the grid renders NaN as a literal "None".
+            df = pd.read_csv(sections)
+            st.dataframe(df.map(_show), hide_index=True, width="stretch")
 
     cfg_file = run_dir / "config.yaml"
     with st.expander("Config that produced this run"):
@@ -386,15 +386,25 @@ def _render_run_detail(run_dir: Path, name: str) -> None:
     log = run_dir / LOG_FILE
     if log.exists():
         with st.expander("Run log"):
-            st.text(tail(log, 600))
+            st.code(tail(log, 600), language=None)
 
 
 # ----------------------------------------------------------------------
 # Tab 3 -- Compare
 # ----------------------------------------------------------------------
 
+# (label, metrics key, decimals, unit, scale)
+_DELTA_STRIP = [
+    ("Crest height", "crest_height", 3, " m", 1.0),
+    ("Steepness", "face_steepness", 3, "", 1.0),
+    ("Wavelength", "wavelength", 2, " m", 1.0),
+    ("Usable width", "usable_width", 2, " m", 1.0),
+    ("Pocket", "pocket_length", 2, " m", 1.0),
+    ("Cleanliness", "cleanliness_std", 1, " mm", 1000.0),
+]
+
+
 def tab_compare() -> None:
-    st.subheader("Compare runs")
     runs = [r for r in discover_runs(PROCESSED)
             if (PROCESSED / r.name / "heightmap.npz").exists()]
     if len(runs) < 2:
@@ -420,59 +430,75 @@ def tab_compare() -> None:
         sa = load_heightmap(PROCESSED / a)
         sb = load_heightmap(PROCESSED / b)
     except Exception as exc:  # noqa: BLE001
-        st.error(f"Could not load heightmaps: {exc}")
+        ui.alert(st, f"Could not load heightmaps: {exc}", "bad")
         return
+
+    # Metric delta strip, coloured by direction.
+    strip = []
+    for label, key, digits, unit, scale in _DELTA_STRIP:
+        va, vb = ma.get(key), mb.get(key)
+        delta = None
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool)
+               and np.isfinite(v) for v in (va, vb)):
+            delta = (vb - va) * scale
+        strip.append(ui.delta_card(
+            label, _fmt(va, digits, scale), _fmt(vb, digits, scale),
+            delta, unit))
+    ui.cards(st, strip)
 
     both = np.concatenate([sa.mean.z[np.isfinite(sa.mean.z)].ravel(),
                            sb.mean.z[np.isfinite(sb.mean.z)].ravel()])
     lim = float(max(np.percentile(np.abs(both), 99), 1e-3)) if both.size else 1.0
 
-    st.markdown("#### Heightmaps — shared colour scale")
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5.2))
-    for ax, stack, name in ((axes[0], sa, a), (axes[1], sb, b)):
-        ax.set_facecolor("#b0b0b0")
-        im = ax.imshow(stack.mean.z, origin="lower", extent=stack.mean.extent,
-                       aspect="equal", cmap="RdBu_r", vmin=-lim, vmax=lim,
-                       interpolation="nearest")
-        ax.set(title=name, xlabel="lateral (m)", ylabel="downrange (m)")
-        fig.colorbar(im, ax=ax, shrink=0.85, label="height (m)")
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
+    ui.section(st, "Heightmaps — shared colour scale")
+    with plt.rc_context(ui.DARK_RC):
+        fig, axes = plt.subplots(1, 2, figsize=(13, 5.2))
+        for ax, stack, name in ((axes[0], sa, a), (axes[1], sb, b)):
+            ax.set_facecolor(ui.DARK_DROPOUT)
+            im = ax.imshow(stack.mean.z, origin="lower",
+                           extent=stack.mean.extent, aspect="equal",
+                           cmap="RdBu_r", vmin=-lim, vmax=lim,
+                           interpolation="nearest")
+            ax.set(title=name, xlabel="lateral (m)", ylabel="downrange (m)")
+            fig.colorbar(im, ax=ax, shrink=0.85, label="height (m)")
+        fig.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
 
-    st.markdown("#### Centreline and face cross-sections")
-    fig, axes = plt.subplots(1, 2, figsize=(13, 4.4))
-    for stack, name, colour in ((sa, a, "#1565c0"), (sb, b, "#c62828")):
-        hm = stack.mean
-        centre = np.abs(hm.lat_centers) <= 1.0
-        block = hm.z[:, centre]
-        prof = np.nanmedian(np.where(np.isfinite(block), block, np.nan), axis=1) \
-            if block.size else np.array([])
-        axes[0].plot(hm.fwd_centers, prof, lw=1.6, color=colour, label=name)
+    ui.section(st, "Centreline and face cross-sections")
+    with plt.rc_context(ui.DARK_RC):
+        fig, axes = plt.subplots(1, 2, figsize=(13, 4.4))
+        for stack, name, colour in ((sa, a, ui.ACCENT_A), (sb, b, ui.ACCENT_B)):
+            hm = stack.mean
+            centre = np.abs(hm.lat_centers) <= 1.0
+            block = hm.z[:, centre]
+            prof = np.nanmedian(np.where(np.isfinite(block), block, np.nan),
+                                axis=1) if block.size else np.array([])
+            axes[0].plot(hm.fwd_centers, prof, lw=1.6, color=colour, label=name)
 
-        for offset, style in ((-2.0, "--"), (0.0, "-"), (2.0, ":")):
-            j = int(np.argmin(np.abs(hm.lat_centers - offset)))
-            axes[1].plot(hm.fwd_centers, hm.z[:, j], lw=1.1, color=colour,
-                         ls=style, alpha=0.85,
-                         label=f"{name} @ {hm.lat_centers[j]:+.0f} m")
-    axes[0].set(title="Centreline profile (|lat| < 1 m)",
-                xlabel="downrange (m)", ylabel="height (m)")
-    axes[1].set(title="Face cross-sections", xlabel="downrange (m)",
-                ylabel="height (m)")
-    for ax in axes:
-        ax.axhline(0, color="k", lw=0.7)
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=7)
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
+            for offset, style in ((-2.0, "--"), (0.0, "-"), (2.0, ":")):
+                j = int(np.argmin(np.abs(hm.lat_centers - offset)))
+                axes[1].plot(hm.fwd_centers, hm.z[:, j], lw=1.1, color=colour,
+                             ls=style, alpha=0.85,
+                             label=f"{name} @ {hm.lat_centers[j]:+.0f} m")
+        axes[0].set(title="Centreline profile (|lat| < 1 m)",
+                    xlabel="downrange (m)", ylabel="height (m)")
+        axes[1].set(title="Face cross-sections", xlabel="downrange (m)",
+                    ylabel="height (m)")
+        for ax in axes:
+            ax.axhline(0, color="#8b93a1", lw=0.7)
+            ax.grid(alpha=0.35)
+            ax.legend(fontsize=7)
+        fig.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
 
-    st.markdown("#### Metric deltas")
-    st.dataframe(_delta_table(ma, mb, a, b), hide_index=True,
-                 width="stretch")
+    ui.section(st, "All metric deltas")
+    ui.table(st, ["metric", a, b, "B − A"],
+             _delta_rows(ma, mb), num_cols={1, 2, 3})
 
 
-def _delta_table(ma: dict, mb: dict, a: str, b: str) -> pd.DataFrame:
+def _delta_rows(ma: dict, mb: dict) -> list[list[str]]:
     keys = ["has_wave", "confidence", "crest_height", "crest_height_median",
             "face_steepness", "wavelength", "usable_width", "crest_curvature",
             "pocket_length", "foam_fraction_on_face", "cleanliness_std",
@@ -480,14 +506,19 @@ def _delta_table(ma: dict, mb: dict, a: str, b: str) -> pd.DataFrame:
     rows = []
     for k in keys:
         va, vb = ma.get(k), mb.get(k)
-        delta = ""
+        delta = "—"
         if isinstance(va, (int, float)) and isinstance(vb, (int, float)) \
                 and not isinstance(va, bool) and not isinstance(vb, bool):
             if np.isfinite(va) and np.isfinite(vb):
-                delta = f"{vb - va:+.4g}"
-        rows.append({"metric": k, a: _show(va), b: _show(vb),
-                     "B - A": str(delta)})
-    return pd.DataFrame(rows)
+                d = vb - va
+                if d > 0:
+                    delta = f'<span class="d-up">{d:+.4g}</span>'
+                elif d < 0:
+                    delta = f'<span class="d-down">{d:+.4g}</span>'
+                else:
+                    delta = f"{d:+.4g}"
+        rows.append([k, _show(va), _show(vb), delta])
+    return rows
 
 
 def _show(v):
@@ -504,18 +535,17 @@ def _show(v):
 
 def main() -> None:
     st.set_page_config(page_title="wakepipe", page_icon="🌊", layout="wide")
-    st.title("🌊 wakepipe")
-    st.caption("Stereo-vision wake measurement — convert, datum, heightmap, "
-               "metrics, report.")
+    ui.inject(st)
 
     with st.sidebar:
-        st.markdown("### Paths")
-        st.code(f"runs:    {PROCESSED}\nconfigs: {CONFIGS}\nreports: {REPORTS}")
+        ui.section(st, "Paths")
+        st.code(f"runs:    {PROCESSED}\nconfigs: {CONFIGS}\nreports: {REPORTS}",
+                language=None)
         runs = discover_runs(PROCESSED)
-        st.metric("Runs", len(runs))
+        ui.sidebar_stat(st, "Runs", len(runs))
         waves = sum(1 for r in runs if r.headline.get("has_wave"))
-        st.metric("With a wave", waves)
-        if st.button("↻ Refresh"):
+        ui.sidebar_stat(st, "With a wave", waves)
+        if st.button("Refresh"):
             st.rerun()
         st.caption("Long stages run in a separate process; closing this page "
                    "does not stop them.")

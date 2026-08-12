@@ -138,7 +138,8 @@ def _app(tmp_path, monkeypatch):
 def test_app_renders_with_no_runs(tmp_path, monkeypatch):
     at = _app(tmp_path, monkeypatch)
     assert not at.exception
-    assert any("wakepipe" in t.value for t in at.title)
+    # The product header is CSS-injected markdown, not st.title.
+    assert any("WAKEPIPE" in m.value for m in at.markdown)
     assert len(at.tabs) == 3
 
 
@@ -153,7 +154,10 @@ def test_app_lists_an_existing_run(tmp_path, monkeypatch):
 
     at = AppTest.from_file(str(APP_ABS), default_timeout=60).run()
     assert not at.exception
-    assert any(df.value["run"].tolist() == ["demo"] for df in at.dataframe)
+    # The runs list is a styled HTML table in markdown, and the run is also
+    # offered in the detail selectbox.
+    assert any("demo" in m.value for m in at.markdown)
+    assert any("demo" in sb.options for sb in at.selectbox)
 
 
 def test_app_reports_a_failed_run_as_failed(tmp_path, monkeypatch):
@@ -170,5 +174,6 @@ def test_app_reports_a_failed_run_as_failed(tmp_path, monkeypatch):
 
     at = AppTest.from_file(str(APP_ABS), default_timeout=60).run()
     assert not at.exception
-    rendered = " ".join(str(df.value) for df in at.dataframe)
-    assert "failed" in rendered
+    # The failed status must be visible in the runs table as a red pill.
+    rendered = " ".join(m.value for m in at.markdown)
+    assert 'wp-bad">failed</span>' in rendered
