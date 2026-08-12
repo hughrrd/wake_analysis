@@ -36,27 +36,38 @@ which once sent the pocket-length search away from the whitewash.
 
 ### Install
 
-Requires Python 3.11+.
+Requires Python 3.11+. Use a **uv-managed CPython, not Homebrew's Python**
+(see the note below).
 
 ```bash
-python3.12 -m venv .venv
+brew install uv                       # once
+uv python install 3.12                # once
+uv venv .venv --python 3.12 --seed    # --seed provides pip inside the venv
 .venv/bin/pip install -e ".[dev,viz,gui]"
 ```
 
-> **Note (Homebrew Python):** some builds (observed on Homebrew 3.12.13) skip
-> the underscore-prefixed `.pth` files pip writes for editable installs, which
-> silently breaks `import wakepipe`. If that happens, add a plainly-named path
-> file once — pip reinstalls will not remove it:
->
-> ```bash
-> echo "$(pwd)/src" > .venv/lib/python3.12/site-packages/wakepipe-src.pth
-> ```
->
+Verify the install:
+
+```bash
+.venv/bin/wakepipe --help
+```
+
+> **Why not Homebrew Python:** Homebrew's `python@3.12` (observed on
+> 3.12.13/3.12.13_4) can stop processing site-packages `.pth` files in a venv
+> — first intermittently, then entirely after a `brew` upgrade rewrites the
+> Cellar path the venv symlinks into. That silently breaks `import wakepipe`
+> for editable installs: on 2026-08-12 the old venv failed 20/20 fresh-shell
+> imports, ignoring both the `__editable__….pth` pip writes *and* the
+> plainly-named `wakepipe-src.pth` workaround previously documented here.
+> A uv-managed interpreter processes `.pth` files normally and lives outside
+> Homebrew's Cellar, so `brew upgrade` cannot break the venv. Verified
+> 2026-08-12: 20/20 fresh-shell imports, 8/8 CLI launches, 3/3 GUI launches.
 > The test suite is immune either way (`pythonpath = ["src"]` in pyproject).
 
 ### GUI
 
 ```bash
+source .venv/bin/activate   # or call .venv/bin/wakepipe directly
 wakepipe gui
 ```
 
@@ -95,7 +106,7 @@ equivalent to `wakepipe gui`.
 
 ### CLI
 
-The same pipeline, one stage per command:
+The same pipeline, one stage per command (with the venv activated, as above):
 
 ```bash
 wakepipe inspect   data/raw/capture.xyz
