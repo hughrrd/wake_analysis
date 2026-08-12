@@ -43,7 +43,7 @@ which once sent the pocket-length search away from the whitewash.
 | 4 — Wave metrics | done, validated against synthetic ground truth |
 | 5 — Visualisation & report | done |
 
-All stages are validated by a synthetic-wake test suite (53 tests, ~20 s, no
+All stages are validated by a synthetic-wake test suite (55 tests, ~20 s, no
 large file needed) and have been run end-to-end on both a synthetic wake and the
 real calm-water capture.
 
@@ -149,7 +149,7 @@ position, face steepness, prominence, valid fraction, and a reason when a
 section is rejected. Run summary adds wavelength, usable width, crest-line
 curvature, cleanliness, pocket length and foam fraction.
 
-Three detection subtleties, each found by the synthetic suite:
+Four detection subtleties, each found by the synthetic suite or the negative control:
 
 - **A wake is a periodic train.** Sections follow one ridge outward from an
   anchor rather than each taking its own argmax; otherwise an off-centre section
@@ -164,7 +164,6 @@ Three detection subtleties, each found by the synthetic suite:
 - **Slope is only trusted on real cells.** The difference stencil must sit on
   cells that held points, so a gap spanned by smoothing cannot masquerade as a
   steep face.
-
 - **A wave needs a coherent crest line.** Prominence alone is not enough: on the
   real calm-water capture 16 of 49 sections crossed the 8 cm threshold at the
   edges of the field of view, while the crest position wandered 3.1 → 6.6 m
@@ -229,7 +228,7 @@ raises a clear error unless `capture.fps` is set.
 .venv/bin/python -m pytest -q
 ```
 
-53 tests, ~20 s, no large file required. `wakepipe.synth_wake` generates
+55 tests, ~20 s, no large file required. `wakepipe.synth_wake` generates
 parameterised wake surfaces — crest height, wavelength, face steepness,
 crest-line curvature, width, pocket/whitewash with synthetic RGB — in the same
 camera convention as the real export, with range-dependent stereo noise and
