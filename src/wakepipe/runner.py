@@ -21,7 +21,7 @@ from pathlib import Path
 import yaml
 
 from .config import load_config
-from .runstate import RunState, is_converted, read_headline
+from .runstate import RunState, is_converted, load_or_infer, read_headline
 
 LOG_FILE = "run.log"
 
@@ -67,7 +67,12 @@ def execute(
     for convert and datum again.
     """
     run_dir = Path(run_dir)
-    state = RunState.load(run_dir)
+    # load_or_infer, not RunState.load: a CLI-created run has no state file,
+    # and the Inspect tab re-runs stage subsets on exactly those runs. Loading
+    # strictly used to crash the runner here -- silently, because stderr went
+    # to DEVNULL -- while the GUI inferred "complete" from the stale artefacts.
+    state = load_or_infer(run_dir)
+    state.inferred = False
     log = Logger(run_dir / LOG_FILE)
 
     cfg_path = run_dir / "config.yaml"
@@ -160,9 +165,15 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     stages = tuple(s for s in args.stages.split(",") if s) if args.stages else None
-    state = execute(args.run_dir, source=args.source,
-                    skip_convert=args.skip_convert, max_frames=args.max_frames,
-                    stages=stages)
+    try:
+        state = execute(args.run_dir, source=args.source,
+                        skip_convert=args.skip_convert,
+                        max_frames=args.max_frames, stages=stages)
+    except Exception:  # noqa: BLE001 - a crashed runner must never be silent
+        Logger(Path(args.run_dir) / LOG_FILE)(
+            f"!! runner crashed before/outside stage execution\n"
+            f"{traceback.format_exc()}")
+        return 1
     return 0 if state.status == "complete" else 1
 
 

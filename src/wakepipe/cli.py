@@ -10,8 +10,20 @@ from pathlib import Path
 
 from .config import load_config
 from .pipeline import run_datum, run_heightmap, run_metrics
+from .runner import write_config_snapshot
 from .store import convert
 from .xyz_reader import sniff_schema
+
+
+def _snapshot(run_dir, cfg) -> None:
+    """Record the effective config beside the run.
+
+    Every stage records what it actually ran with, so the GUI's Inspect tab
+    can re-run stage subsets (heightmap -> metrics -> report on a new window)
+    without silently falling back to packaged defaults, and the Runs tab can
+    show the config that produced any run -- CLI and GUI runs alike.
+    """
+    write_config_snapshot(Path(run_dir), cfg.data)
 
 
 def _add_common(p: argparse.ArgumentParser) -> None:
@@ -59,6 +71,7 @@ def cmd_convert(args) -> int:
         max_frames=args.max_frames,
         progress=progress if args.log_every else None,
     )
+    _snapshot(args.out, cfg)
     meta = man.meta
     print(f"\n[convert] {meta['n_frames']} frames "
           f"({meta['n_frames_ok']} ok), {meta['total_points']:,} points "
@@ -73,12 +86,16 @@ def cmd_convert(args) -> int:
 
 
 def cmd_datum(args) -> int:
-    run_datum(args.run, load_config(args.config), voxel=not args.full_res)
+    cfg = load_config(args.config)
+    _snapshot(args.run, cfg)
+    run_datum(args.run, cfg, voxel=not args.full_res)
     return 0
 
 
 def cmd_heightmap(args) -> int:
-    run_heightmap(args.run, load_config(args.config), voxel=not args.full_res)
+    cfg = load_config(args.config)
+    _snapshot(args.run, cfg)
+    run_heightmap(args.run, cfg, voxel=not args.full_res)
     return 0
 
 
@@ -100,13 +117,17 @@ def cmd_gui(args) -> int:
 
 
 def cmd_metrics(args) -> int:
-    run_metrics(args.run, load_config(args.config))
+    cfg = load_config(args.config)
+    _snapshot(args.run, cfg)
+    run_metrics(args.run, cfg)
     return 0
 
 
 def cmd_report(args) -> int:
     from .report import build_report
-    out = build_report(args.run, load_config(args.config), args.out)
+    cfg = load_config(args.config)
+    _snapshot(args.run, cfg)
+    out = build_report(args.run, cfg, args.out)
     print(f"[report] wrote {out}")
     return 0
 

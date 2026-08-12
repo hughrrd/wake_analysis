@@ -452,6 +452,15 @@ def _window_controls(run_dir: Path, name: str, ids: list[int]) -> None:
     if launch:
         from wakepipe.runner import load_run_config
         cfg = load_run_config(run_dir) or {}
+        if not cfg:
+            # Without a snapshot the re-run would silently execute on packaged
+            # defaults -- different grid, bounds and window than the run was
+            # built with. Refuse rather than produce a plausible wrong answer.
+            ui.alert(st, "This run has no config snapshot (config.yaml), so a "
+                         "re-run would silently use packaged defaults. Re-run "
+                         "any CLI stage with its -c config to record one, then "
+                         "retry.", "bad")
+            return
         cfg.setdefault("temporal", {})
         cfg["temporal"]["frame_start"] = int(lo)
         cfg["temporal"]["frame_end"] = int(hi)

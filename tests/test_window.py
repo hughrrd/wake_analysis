@@ -125,6 +125,24 @@ def test_execute_rejects_unknown_stage(run_dir):
         execute(run_dir, stages=("heightmap", "frobnicate"))
 
 
+def test_stage_subset_works_without_state_file(run_dir, monkeypatch):
+    """CLI-created runs have no run_state.json; the Inspect tab re-runs stage
+    subsets on exactly those runs. This used to crash the runner before any
+    stage executed -- silently, with the GUI then inferring 'complete' from
+    the stale artefacts left by the original run."""
+    monkeypatch.chdir(run_dir.parents[1])
+    state_file = run_dir / "run_state.json"
+    state_file.unlink()
+    _cfg_with_bounds(run_dir, 1, 2)
+
+    state = execute(run_dir, stages=("heightmap", "metrics", "report"))
+
+    assert state.status == COMPLETE, state.error
+    assert state_file.exists()          # the re-run leaves a real state behind
+    assert not state.inferred
+    np.testing.assert_array_equal(load_heightmap(run_dir).frame_ids, [1, 2])
+
+
 def test_window_label_states_ids_and_gaps():
     def stack_with(ids):
         return TemporalStack(mean=None, variance=None, n_frames=None,
