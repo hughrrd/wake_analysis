@@ -82,6 +82,23 @@ def cmd_heightmap(args) -> int:
     return 0
 
 
+def cmd_gui(args) -> int:
+    """Launch the Streamlit app. Streamlit needs a script path, not a module."""
+    import subprocess
+    from importlib.util import find_spec
+
+    if find_spec("streamlit") is None:
+        print("error: streamlit is not installed. Install it with:\n"
+              "  pip install 'wakepipe[gui]'", file=sys.stderr)
+        return 1
+    script = Path(__file__).resolve().parent / "gui_app.py"
+    cmd = [sys.executable, "-m", "streamlit", "run", str(script),
+           "--server.port", str(args.port)]
+    if args.no_browser:
+        cmd += ["--server.headless", "true"]
+    return subprocess.call(cmd)
+
+
 def cmd_metrics(args) -> int:
     run_metrics(args.run, load_config(args.config))
     return 0
@@ -139,6 +156,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--full-res", action="store_true")
     _add_common(p)
     p.set_defaults(func=cmd_heightmap)
+
+    p = sub.add_parser("gui", help="launch the Streamlit app")
+    p.add_argument("--port", type=int, default=8501)
+    p.add_argument("--no-browser", action="store_true")
+    p.set_defaults(func=cmd_gui)
 
     p = sub.add_parser("metrics", help="compute wave metrics for a run")
     p.add_argument("run", type=Path)

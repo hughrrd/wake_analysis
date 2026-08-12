@@ -32,6 +32,74 @@ which once sent the pocket-length search away from the whitewash.
 
 ---
 
+## Quickstart
+
+### Install
+
+Requires Python 3.11+.
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -e ".[dev,viz,gui]"
+```
+
+### GUI
+
+```bash
+wakepipe gui
+```
+
+Opens a local Streamlit app at <http://localhost:8501> with three tabs:
+
+- **New Run** — point it at a `.xyz` on disk (a path, not an upload: these files
+  are tens of GB), name the run, pick a base config from `configs/` and edit the
+  key fields (fps, grid cell size, datum ROI). One button runs
+  convert → datum → heightmap → metrics → report, showing per-stage status,
+  elapsed time and streamed log output. If the run directory already holds a
+  frame store it offers to skip convert. A stage failure stops the run and is
+  shown as failed — never left looking complete.
+- **Runs** — every run under `data/processed/`, with status, wave detected,
+  confidence and headline metrics. Select one for the report figure, the full
+  metric table, per-section metrics, datum diagnostics and the config that
+  produced it.
+- **Compare** — two runs side by side: heightmaps on a shared colour scale,
+  overlaid centreline and face cross-sections, and a metric delta table. A run
+  with `has_wave=False` is shown but visibly flagged.
+
+Stages run in a separate process, so the UI stays responsive and closing the
+browser tab does not stop a run in progress. `streamlit run app.py` is
+equivalent to `wakepipe gui`.
+
+### CLI
+
+The same pipeline, one stage per command:
+
+```bash
+wakepipe inspect   data/raw/capture.xyz
+wakepipe convert   data/raw/capture.xyz --out data/processed/run01 -c configs/mine.yaml
+wakepipe datum     data/processed/run01 -c configs/mine.yaml
+wakepipe heightmap data/processed/run01 -c configs/mine.yaml
+wakepipe metrics   data/processed/run01 -c configs/mine.yaml
+wakepipe report    data/processed/run01 -c configs/mine.yaml
+```
+
+Useful extras: `--max-frames N` on convert for a quick slice, `--full-res` on
+datum/heightmap to use the full-resolution store, `wakepipe view <run>` for an
+interactive Open3D cloud, and `wakepipe plot <run>` for the 2D overview figure.
+
+### Try it without a capture
+
+```bash
+python scripts/make_synthetic_run.py --out data/raw/synthetic_wake.xyz --frames 12
+wakepipe convert data/raw/synthetic_wake.xyz --out data/processed/synth_wake -c configs/synthetic.yaml
+wakepipe datum data/processed/synth_wake -c configs/synthetic.yaml
+wakepipe heightmap data/processed/synth_wake -c configs/synthetic.yaml
+wakepipe metrics data/processed/synth_wake -c configs/synthetic.yaml
+wakepipe report data/processed/synth_wake -c configs/synthetic.yaml
+```
+
+---
+
 ## Status
 
 | Task | State |
@@ -42,8 +110,9 @@ which once sent the pocket-length search away from the whitewash.
 | 3 — Heightmap & temporal averaging | done |
 | 4 — Wave metrics | done, validated against synthetic ground truth |
 | 5 — Visualisation & report | done |
+| GUI (Streamlit) | done |
 
-All stages are validated by a synthetic-wake test suite (55 tests, ~20 s, no
+All stages are validated by a synthetic-wake test suite (80 tests, ~25 s, no
 large file needed) and have been run end-to-end on both a synthetic wake and the
 real calm-water capture.
 
@@ -63,10 +132,14 @@ src/wakepipe/
   metrics.py         Task 4 — crest, steepness, crest line, pocket, cleanliness
   report.py          Task 5 — single-page run report
   pipeline.py        stage drivers over a converted store
+  runstate.py        per-run state file: status, timings, config snapshot
+  runner.py          sequential stage execution in its own process
+  gui_app.py         Streamlit app (New Run / Runs / Compare)
   viz.py             2D overview figure, Open3D viewer
   cli.py             `wakepipe` entry point
   synth.py           simple analytic surface (pipeline plumbing tests)
   synth_wake.py      parameterised wake shapes + independent ground truth
+app.py               `streamlit run app.py` entry point
 tests/               pytest suite, synthetic data only
 configs/             default.yaml, test_capture.yaml, synthetic.yaml
 scripts/             inspection utilities, synthetic run generator
@@ -75,25 +148,7 @@ data/processed/      gitignored — converted stores
 reports/             gitignored — generated figures
 ```
 
-## Install
-
-Requires Python 3.11+.
-
-```bash
-python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev,viz]"
-```
-
-## Pipeline
-
-```bash
-wakepipe inspect   data/raw/capture.xyz
-wakepipe convert   data/raw/capture.xyz --out data/processed/run01 -c configs/mine.yaml
-wakepipe datum     data/processed/run01 -c configs/mine.yaml
-wakepipe heightmap data/processed/run01 -c configs/mine.yaml
-wakepipe metrics   data/processed/run01 -c configs/mine.yaml
-wakepipe report    data/processed/run01 -c configs/mine.yaml
-wakepipe view      data/processed/run01 --mode datum       # interactive Open3D
-```
+## Pipeline stages in detail
 
 ### 1. Convert
 
@@ -228,7 +283,7 @@ raises a clear error unless `capture.fps` is set.
 .venv/bin/python -m pytest -q
 ```
 
-55 tests, ~20 s, no large file required. `wakepipe.synth_wake` generates
+80 tests, ~25 s, no large file required. `wakepipe.synth_wake` generates
 parameterised wake surfaces — crest height, wavelength, face steepness,
 crest-line curvature, width, pocket/whitewash with synthetic RGB — in the same
 camera convention as the real export, with range-dependent stereo noise and
