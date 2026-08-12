@@ -81,6 +81,19 @@ def cmd_heightmap(args) -> int:
     return 0
 
 
+def cmd_plot(args) -> int:
+    from .viz import plot_run
+    out = plot_run(args.run, args.out)
+    print(f"[plot] wrote {out}")
+    return 0
+
+
+def cmd_view(args) -> int:
+    from .viz import view_open3d
+    view_open3d(args.run, args.frame, mode=args.mode)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="wakepipe",
                                  description="Stereo wake post-processing pipeline")
@@ -113,6 +126,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--full-res", action="store_true")
     _add_common(p)
     p.set_defaults(func=cmd_heightmap)
+
+    p = sub.add_parser("plot", help="2D overview figure for a run")
+    p.add_argument("run", type=Path)
+    p.add_argument("--out", type=Path, default=None)
+    _add_common(p)
+    p.set_defaults(func=cmd_plot)
+
+    p = sub.add_parser("view", help="interactive Open3D view of one frame")
+    p.add_argument("run", type=Path)
+    p.add_argument("--frame", type=int, default=None)
+    p.add_argument("--mode", choices=("raw", "inliers", "datum"), default="datum")
+    _add_common(p)
+    p.set_defaults(func=cmd_view)
 
     return ap
 

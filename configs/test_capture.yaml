@@ -1,0 +1,26 @@
+# Config for the 33GB test.xyz capture (flat water, no wake -- see README).
+capture:
+  fps: null            # unknown: the export carries no timestamps
+  units: mm
+  up_axis: -y          # ZED IMAGE convention
+  forward_axis: z
+
+convert:
+  voxel_size: 0.02
+
+datum:
+  roi:
+    lateral_exclude: 3.0
+    lateral_max: 12.0
+    forward_min: 2.0
+    forward_max: 12.0
+
+raster:
+  cell_size: 0.05
+  bounds:
+    forward: [2.0, 12.0]
+    lateral: [-8.0, 8.0]
+
+temporal:
+  window_frames: 30
+  min_frames_per_cell: 3
