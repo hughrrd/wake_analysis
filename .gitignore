@@ -37,3 +37,7 @@ env/
 .DS_Store
 .idea/
 .vscode/
+
+# Smoke-test scratch (scripts, logs, venv backup)
+_smoke/
+_smoke_to_delete/

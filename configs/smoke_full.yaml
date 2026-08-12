@@ -1,0 +1,32 @@
+# Smoke-test config for the full test.xyz negative-control run (2026-08-12).
+# Identical to test_capture.yaml except the temporal window is expressed in
+# SECONDS to exercise the fps->frames path.
+# ASSUMPTION: fps is set to 15 (typical ZED depth rate). The export carries no
+# timestamps, so this cannot be verified from the file; 10 s @ 15 fps = the
+# same 150-frame window the reference full_capture run used.
+capture:
+  fps: 15
+  units: mm
+  up_axis: -y          # ZED IMAGE convention
+  forward_axis: z
+
+convert:
+  voxel_size: 0.02
+
+datum:
+  roi:
+    lateral_exclude: 3.0
+    lateral_max: 12.0
+    forward_min: 2.0
+    forward_max: 12.0
+
+raster:
+  cell_size: 0.05
+  bounds:
+    forward: [2.0, 12.0]
+    lateral: [-8.0, 8.0]
+
+temporal:
+  window_frames: null   # must be null when window_seconds is set
+  window_seconds: 10.0  # -> 150 frames at the assumed 15 fps
+  min_frames_per_cell: 3
