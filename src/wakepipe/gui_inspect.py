@@ -62,6 +62,51 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
+def _persist_camera_js() -> None:
+    """Keep the 3D camera across frame scrubs.
+
+    Workaround for streamlit#8882: since Streamlit 1.35 `st.plotly_chart`
+    remounts the chart's DOM node on every (fragment) rerun, so Plotly's
+    `uirevision` never sees the previous state and the camera snaps back to
+    the default on every frame step. This same-origin helper iframe watches
+    the parent page: it saves the camera on every user rotation and re-applies
+    it whenever a fresh 3D chart mounts. Delete once the upstream fix ships.
+    """
+    import streamlit.components.v1 as components
+
+    components.html(
+        """
+        <script>
+        (function() {
+          const P = window.parent;
+          const KEY = 'wakepipe-inspect-camera';
+          function tick() {
+            try {
+              const gds = P.document.querySelectorAll('.js-plotly-plot');
+              for (const gd of gds) {
+                if (!gd._fullLayout || !gd._fullLayout.scene) continue;
+                if (gd.__wpCam) continue;
+                gd.__wpCam = true;
+                const saved = P.sessionStorage.getItem(KEY);
+                if (saved)
+                  P.Plotly.relayout(gd, {'scene.camera': JSON.parse(saved)});
+                gd.on('plotly_relayout', (e) => {
+                  if (e && e['scene.camera'])
+                    P.sessionStorage.setItem(KEY,
+                                             JSON.stringify(e['scene.camera']));
+                });
+              }
+            } catch (err) { /* parent not ready yet */ }
+          }
+          tick();
+          setInterval(tick, 400);
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+
 @st.cache_data(max_entries=8)
 def _datum_table(run_dir: str, _m: float) -> pd.DataFrame:
     return pd.read_parquet(Path(run_dir) / "datum.parquet")
@@ -355,6 +400,7 @@ def render_inspect(run_dir: Path, name: str) -> None:
                                 show_inliers=show_inliers)
         st.plotly_chart(fig, key=f"insp3d_{mode}", width="stretch",
                         config={"displaylogo": False})
+        _persist_camera_js()
         st.caption(caption)
 
         # ---- diagnostics strip --------------------------------------
