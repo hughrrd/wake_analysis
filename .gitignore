@@ -1,0 +1,39 @@
+# ---------------------------------------------------------------
+# Data — NEVER commit. The raw ZED exports are multi-GB.
+# ---------------------------------------------------------------
+data/
+*.xyz
+*.ply
+*.pcd
+*.svo
+*.svo2
+*.npy
+*.npz
+*.parquet
+
+# Generated output
+reports/
+!reports/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
