@@ -71,6 +71,10 @@ metrics:
   min_prominence: 0.08       # m, trough-to-crest below this is not a wave
   min_detected_fraction: 0.4 # fraction of sections that must detect a crest
   max_crest_line_rms: 0.60   # m, quadratic fit residual before flagging
+  # A wave's crest line is smooth. If the crest's downrange position moves more
+  # than this per section step, the "detections" are noise and no wave is
+  # reported. Real calm water reads 0.375 here; a synthetic wave reads 0.050.
+  max_crest_step: 0.15
   usable_width_fraction: 0.5 # width where crest height >= this * peak
   # A wake is a periodic train, so an off-centre section can lock onto the
   # neighbouring period's crest. Sections are measured by following one ridge

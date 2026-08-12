@@ -223,3 +223,34 @@ def test_section_reports_reason_when_undetected(wake_cfg):
     s = measure_section(0.0, holes, fwd, wake_cfg)
     assert not s.detected
     assert "valid" in s.reason
+
+
+def test_incoherent_detections_are_rejected(wake_cfg):
+    """Noise that clears the prominence threshold must not become a wave.
+
+    This is the failure the real calm-water capture produced: 16 of 49 sections
+    crossed the 8 cm prominence threshold at the edges of the field of view, but
+    the crest position wandered 3.1 -> 6.6 m across 2.5 m of lateral span. A
+    wave has a coherent crest line; noise does not.
+    """
+    from wakepipe.raster import Heightmap
+
+    rng = np.random.default_rng(7)
+    lat_edges = np.arange(-9.0, 9.05, 0.05)
+    fwd_edges = np.arange(2.0, 13.05, 0.05)
+    shape = (len(fwd_edges) - 1, len(lat_edges) - 1)
+    # Amplitude comfortably above min_prominence, but spatially incoherent.
+    z = rng.normal(0.0, 0.12, shape).astype(np.float32)
+    hm = Heightmap(z, np.ones(shape, np.int32), lat_edges, fwd_edges, 0.05)
+
+    summary, _ = compute_metrics(hm, wake_cfg)
+    assert summary.has_wave is False
+    assert summary.confidence == "none"
+    assert any("incoherent_crest_line" in f for f in summary.flags)
+
+
+def test_a_real_wave_has_a_coherent_crest_line(wake_cfg):
+    """The complement: a genuine wave's crest drifts little between sections."""
+    summary, _, _ = build(WakeParams(seed=51), wake_cfg)
+    assert summary.has_wave
+    assert summary.crest_line_step < 0.15

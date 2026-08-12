@@ -1,0 +1,33 @@
+# Synthetic wake run (scripts/make_synthetic_run.py). Camera at 2.4 m tower
+# height, pitched down 25 deg -- the intended real-capture geometry.
+capture:
+  fps: 30              # the generator's nominal rate; set explicitly here
+  units: mm
+  up_axis: -y
+  forward_axis: z
+
+convert:
+  voxel_size: 0.02
+
+datum:
+  roi:
+    lateral_exclude: 6.5   # the wake fills the centre; fit the outer flanks
+    lateral_max: 9.0
+    forward_min: 2.0
+    forward_max: 13.0
+
+raster:
+  cell_size: 0.05
+  bounds:
+    forward: [2.0, 13.0]
+    lateral: [-9.0, 9.0]
+
+temporal:
+  window_seconds: 0.4      # 12 frames @ 30 fps
+  window_frames: null
+  min_frames_per_cell: 3
+
+metrics:
+  face_region:
+    forward: [2.5, 12.5]
+    lateral: [-6.0, 6.0]

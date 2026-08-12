@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +16,10 @@ import pandas as pd
 
 from .config import Config
 from .datum import PlaneFit, fit_datum, flag_outlier_tilts
-from .raster import Heightmap, TemporalStack, rasterize, temporal_average
+from .metrics import compute_metrics, foam_from_rgb
+from .raster import (
+    Heightmap, TemporalStack, rasterize, rasterize_scalar, temporal_average,
+)
 from .store import Manifest, load_frame
 
 
@@ -93,26 +97,41 @@ def run_heightmap(
                                                                 "voxel_size")))}
 
     maps: list[Heightmap] = []
+    foams: list[np.ndarray] = []
     t0 = time.perf_counter()
     for fid, row in by_id.items():
         if fid not in paths:
             continue
         frame = load_frame(paths[fid])
         fit = _rebuild_fit(row)
-        maps.append(_frame_to_heightmap(frame.xyz, fit, cfg))
+        xyz = frame.xyz.astype(np.float64)
+        proj = fit.frame.project(xyz)
+        maps.append(rasterize(proj, cfg))
+        if frame.rgb is not None:
+            foams.append(rasterize_scalar(proj, foam_from_rgb(frame.rgb, cfg), cfg))
     elapsed = time.perf_counter() - t0
 
     stack = temporal_average(
         maps, min_frames_per_cell=cfg.section("temporal", "min_frames_per_cell")
     )
-    np.savez_compressed(
-        root / "heightmap.npz",
+    if foams:
+        # All-NaN cells are expected wherever every frame dropped out.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            stack.foam = np.nanmean(np.stack(foams), axis=0).astype(np.float32)
+
+    arrays = dict(
         mean=stack.mean.z, count=stack.mean.count, variance=stack.variance,
         n_frames=stack.n_frames, lat_edges=stack.mean.lat_edges,
         fwd_edges=stack.mean.fwd_edges, cell_size=stack.mean.cell_size,
         window=stack.window,
     )
+    if stack.foam is not None:
+        arrays["foam"] = stack.foam
+    np.savez_compressed(root / "heightmap.npz", **arrays)
 
+    if foams:
+        log(f"[heightmap] foam map built from RGB ({len(foams)} frames)")
     log(f"[heightmap] {len(maps)} frames in {elapsed:.1f}s; grid "
         f"{stack.mean.z.shape[0]}x{stack.mean.z.shape[1]} @ "
         f"{stack.mean.cell_size * 100:.0f} cm")
@@ -150,5 +169,41 @@ def load_heightmap(root: str | Path) -> TemporalStack:
     with np.load(root / "heightmap.npz") as z:
         mean = Heightmap(z["mean"], z["count"], z["lat_edges"], z["fwd_edges"],
                          float(z["cell_size"]))
-        return TemporalStack(mean=mean, variance=z["variance"],
-                             n_frames=z["n_frames"], window=int(z["window"]))
+        return TemporalStack(
+            mean=mean, variance=z["variance"], n_frames=z["n_frames"],
+            window=int(z["window"]),
+            foam=z["foam"] if "foam" in z.files else None,
+        )
+
+
+def run_metrics(root: str | Path, cfg: Config, *, log=print):
+    """Task 4 over a processed run; writes metrics.csv and metrics.json."""
+    root = Path(root)
+    stack = load_heightmap(root)
+    summary, table = compute_metrics(
+        stack.mean, cfg, variance=stack.variance, foam=stack.foam,
+    )
+    table.to_csv(root / "metrics.csv", index=False)
+    payload = summary.to_dict()
+    payload["run"] = root.name
+    with open(root / "metrics.json", "w") as fh:
+        json.dump(payload, fh, indent=2, default=float)
+
+    log(f"[metrics] wave detected: {summary.has_wave} "
+        f"(confidence {summary.confidence})")
+    if summary.flags:
+        log(f"[metrics] flags: {', '.join(summary.flags)}")
+    log(f"[metrics] sections detected: {summary.n_detected}/{summary.n_sections}")
+    if summary.has_wave:
+        log(f"[metrics] crest height   {summary.crest_height:.3f} m "
+            f"(median {summary.crest_height_median:.3f})")
+        log(f"[metrics] face steepness {summary.face_steepness:.3f}")
+        log(f"[metrics] wavelength     {summary.wavelength:.2f} m")
+        log(f"[metrics] usable width   {summary.usable_width:.2f} m")
+        log(f"[metrics] crest curvature {summary.crest_curvature:+.4f} 1/m")
+        log(f"[metrics] pocket length  {summary.pocket_length:.2f} m")
+        log(f"[metrics] foam on face   {summary.foam_fraction_on_face:.3f}")
+    if np.isfinite(summary.cleanliness_std):
+        log(f"[metrics] cleanliness    {summary.cleanliness_std * 1000:.1f} mm "
+            f"temporal std")
+    return summary, table

@@ -22,5 +22,5 @@ raster:
     lateral: [-8.0, 8.0]
 
 temporal:
-  window_frames: 30
+  window_frames: 150   # fps unknown for this export, so windows are in frames
   min_frames_per_cell: 3

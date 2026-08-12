@@ -2,46 +2,78 @@
 
 Post-processing pipeline for stereo-vision wake measurement. Ingests ZED 2i
 point-cloud exports, establishes a still-water datum, builds heightmaps, and
-(once a wake capture exists) extracts quantitative wave metrics for correlation
-against rider ratings.
+extracts quantitative wave metrics for correlation against rider ratings.
+
+---
+
+## ⚠ Coordinate convention — read before adding a new export
+
+**The ZED export uses the IMAGE convention: X right, Y *DOWN*, Z forward.**
+
+Up is therefore `-y`, which is why `capture.up_axis` accepts a sign. This was
+established empirically from the example capture (see
+[Findings](#findings-from-the-example-capture)) and it is easy to regress:
+getting the sign backwards silently swaps **crests for troughs**, and every
+downstream metric still looks plausible.
+
+Two protections are in place, and both should be kept:
+
+1. **The datum derives its own orientation from geometry.** `datum._orient`
+   flips the fitted plane so the camera origin sits on the positive side —
+   a boat-mounted camera is always above the water. `capture.up_axis` is only a
+   cross-check (reported as `tilt_deg`), never the source of truth. A new export
+   with a different handedness will therefore still produce correct signs.
+2. **`test_datum.py::test_normal_points_up_not_down`** asserts the camera sits
+   at `+camera_height` above the datum and that the up normal opposes raw `+Y`.
+
+Related: `lateral` is **starboard-positive**, built as `cross(forward, up)`. In
+this left-handed Y-down frame the opposite order yields a port-positive axis,
+which once sent the pocket-length search away from the whitewash.
+
+---
 
 ## Status
 
 | Task | State |
 |---|---|
-| 0 — Data inspection | done, see [Findings](#findings-from-the-example-capture) |
+| 0 — Data inspection | done |
 | 1 — Ingestion & storage | done |
 | 2 — Water-plane datum (RANSAC) | done |
 | 3 — Heightmap & temporal averaging | done |
-| 4 — Wave metrics | not started (blocked: see below) |
-| 5 — Visualisation & report | 2D overview + Open3D viewer done; run report not started |
+| 4 — Wave metrics | done, validated against synthetic ground truth |
+| 5 — Visualisation & report | done |
 
-Tasks 1–3 are validated by a synthetic-wake test suite (38 tests, no large file
-required) and have been run end-to-end on a slice of the real capture.
+All stages are validated by a synthetic-wake test suite (53 tests, ~20 s, no
+large file needed) and have been run end-to-end on both a synthetic wake and the
+real calm-water capture.
+
+**Foam/pocket metrics require RGB**, which the current example export lacks.
+The code path is complete and tested against synthetic colour; it activates
+automatically when an XYZRGB export is supplied.
 
 ## Layout
 
 ```
-src/wakepipe/        package
-  config.py          YAML config loading, axis/unit handling
-  xyz_reader.py      streaming CSV/.xyz ingest, schema sniffing
+src/wakepipe/
+  config.py          YAML config, signed axis specs, unit handling
+  xyz_reader.py      streaming CSV/.xyz ingest, schema sniffing, optional RGB
   store.py           per-frame store, manifest, voxel downsampling
   datum.py           Task 2 — RANSAC water plane, boat frame, diagnostics
   raster.py          Task 3 — heightmap, temporal mean/variance, inpainting
+  metrics.py         Task 4 — crest, steepness, crest line, pocket, cleanliness
+  report.py          Task 5 — single-page run report
   pipeline.py        stage drivers over a converted store
   viz.py             2D overview figure, Open3D viewer
   cli.py             `wakepipe` entry point
-  synth.py           analytic wake generator (test data)
+  synth.py           simple analytic surface (pipeline plumbing tests)
+  synth_wake.py      parameterised wake shapes + independent ground truth
 tests/               pytest suite, synthetic data only
-configs/             default.yaml + per-capture configs
-scripts/             one-off inspection utilities
-data/raw/            gitignored — large exports live here
+configs/             default.yaml, test_capture.yaml, synthetic.yaml
+scripts/             inspection utilities, synthetic run generator
+data/raw/            gitignored — large exports
 data/processed/      gitignored — converted stores
-reports/             gitignored (except .gitkeep) — generated figures
+reports/             gitignored — generated figures
 ```
-
-`data/`, `reports/`, `*.xyz`, `*.npz` and virtualenvs are gitignored. The 33 GB
-example export must never be staged.
 
 ## Install
 
@@ -51,33 +83,22 @@ Requires Python 3.11+.
 python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev,viz]"
 ```
 
-## Pipeline stages
-
-### 0. Inspect
+## Pipeline
 
 ```bash
-wakepipe inspect data/raw/test.xyz
+wakepipe inspect   data/raw/capture.xyz
+wakepipe convert   data/raw/capture.xyz --out data/processed/run01 -c configs/mine.yaml
+wakepipe datum     data/processed/run01 -c configs/mine.yaml
+wakepipe heightmap data/processed/run01 -c configs/mine.yaml
+wakepipe metrics   data/processed/run01 -c configs/mine.yaml
+wakepipe report    data/processed/run01 -c configs/mine.yaml
+wakepipe view      data/processed/run01 --mode datum       # interactive Open3D
 ```
-
-Reports delimiter, columns, frame column, and whether RGB is present. For deeper
-structural probing of a multi-GB file without reading it whole:
-
-```bash
-python scripts/inspect_xyz.py data/raw/test.xyz --probes 24
-python scripts/probe_frame.py data/raw/test.xyz --frame 200
-```
-
-`probe_frame.py` binary-searches a frame by byte offset — the export is ordered
-by frame, so any single frame is reachable in ~2 s without a full scan.
 
 ### 1. Convert
 
-```bash
-wakepipe convert data/raw/test.xyz --out data/processed/run01 -c configs/test_capture.yaml
-```
-
-Streams the file in blocks (never loads it whole), converts source units to
-meters, and writes:
+Streams the file in blocks — nothing loads the whole export — converts source
+units to metres, and writes:
 
 ```
 data/processed/run01/
@@ -87,78 +108,120 @@ data/processed/run01/
   manifest.json             schema, units, throughput, projected full-file time
 ```
 
-Both stores are kept: later stages default to the voxel store for iteration
-speed and take `--full-res` to use the full-resolution one. Frames below
-`convert.min_points_per_frame` are recorded with `ok=false` rather than dropped
-silently — the example capture's final frame is truncated mid-write.
+Later stages default to the voxel store and take `--full-res` for the full one.
+`--max-frames N` converts a slice and still projects a full-file time.
 
-`--max-frames N` converts a slice and still reports a projected full-file time.
+**Truncated frames.** A frame cut short mid-write can still clear an absolute
+point-count floor — the example capture's frame 396 holds 776k points against a
+1.58M median. Frames below `convert.min_points_fraction` of the capture median
+are marked `ok=false` with the reason recorded, and skipped downstream. They are
+flagged in the manifest, never silently dropped.
 
 ### 2. Datum
 
-```bash
-wakepipe datum data/processed/run01 -c configs/test_capture.yaml
-```
-
 Two-pass per-frame RANSAC. Pass 1 fits everything, only to establish the frame
 needed to evaluate the ROI; pass 2 refits on the **undisturbed flanks only**
-(`datum.roi.lateral_exclude` masks the central wake out, `lateral_max` /
-`forward_min` / `forward_max` bound the rest), so wake energy cannot tilt the
-datum. Points are then expressed as `(lateral, forward, height)` with height=0
-at still water, which removes boat pitch and roll without an IMU.
+(`datum.roi.lateral_exclude` masks the central wake out), so wake energy cannot
+tilt the datum. Points then become `(lateral, forward, height)` with height=0 at
+still water — removing boat pitch and roll without an IMU.
 
-The normal's sign is resolved by requiring the **camera to be above the water**,
-not by trusting an axis convention — see [Axis convention](#axis-convention).
-
-Writes `datum.parquet`: inlier fraction, residual RMS, camera height, tilt, and
-flags per frame. Frames failing `datum.quality` thresholds, or whose normal
-deviates from the sequence median, are flagged and skipped downstream.
+Writes `datum.parquet` with inlier fraction, residual RMS, camera height, tilt
+and flags per frame. Frames failing `datum.quality`, or whose normal deviates
+from the sequence median, are flagged and skipped.
 
 ### 3. Heightmap
 
-```bash
-wakepipe heightmap data/processed/run01 -c configs/test_capture.yaml
-```
+Per-cell **median** height (robust to stereo speckle) on a regular boat-frame
+grid, with per-cell counts, averaged over `temporal.window_frames` into a mean
+heightmap plus a per-cell temporal variance map — the cleanliness input.
 
-Rasterises each frame to a regular boat-frame grid using **per-cell median**
-height (robust to stereo speckle), carries per-cell point counts, then averages
-over `temporal.window_frames` to produce a mean heightmap plus a per-cell
-temporal variance map — the cleanliness metric input.
+Cells with no returns stay **NaN**. A glassy face drops out of the stereo match,
+and filling those holes silently would fabricate exactly the surface being
+measured. `raster.inpaint()` exists for visualisation and tags every filled cell
+in an `inpainted` mask; `compute_metrics` raises `InpaintedDataError` if handed
+one.
 
-Cells with no returns stay **NaN**. A glassy, low-texture wave face drops out of
-the stereo match, and filling those holes silently would fabricate exactly the
-surface being measured. `raster.inpaint()` exists for visualisation and tags
-every filled cell in an `inpainted` mask so no metric can consume one.
+### 4. Metrics
 
-### 5. Visualise
+Writes `metrics.csv` (one row per lateral cross-section) and `metrics.json`
+(run summary). Per section: crest height (trough-to-crest), crest and trough
+position, face steepness, prominence, valid fraction, and a reason when a
+section is rejected. Run summary adds wavelength, usable width, crest-line
+curvature, cleanliness, pocket length and foam fraction.
 
-```bash
-wakepipe plot data/processed/run01                     # 2D overview -> reports/
-wakepipe view data/processed/run01 --mode datum        # interactive Open3D
-wakepipe view data/processed/run01 --mode inliers      # plane-fit inliers
-wakepipe view data/processed/run01 --mode raw
-```
+Three detection subtleties, each found by the synthetic suite:
+
+- **A wake is a periodic train.** Sections follow one ridge outward from an
+  anchor rather than each taking its own argmax; otherwise an off-centre section
+  where the envelope has decayed locks onto a *neighbouring period's* crest and
+  corrupts the crest line. The anchor is the first crest astern that clears the
+  prominence threshold and both window edges — not the marginally highest, which
+  landed on a second crest clipped by the far edge and halved the measured
+  curvature.
+- **Face steepness is reported where the wave actually is** (sections within
+  `steepness_core_fraction` of the peak). The max over ~40 noisy per-section
+  estimates is biased high — it read 0.61 against 0.52 truth.
+- **Slope is only trusted on real cells.** The difference stencil must sit on
+  cells that held points, so a gap spanned by smoothing cannot masquerade as a
+  steep face.
+
+- **A wave needs a coherent crest line.** Prominence alone is not enough: on the
+  real calm-water capture 16 of 49 sections crossed the 8 cm threshold at the
+  edges of the field of view, while the crest position wandered 3.1 → 6.6 m
+  across 2.5 m of lateral span. The crest's downrange drift per section step
+  (`crest_line_step`) separates the two cleanly — 0.375 m on calm-water noise
+  against 0.050 m on a synthetic wave — and a run above `metrics.max_crest_step`
+  reports no wave at all.
+
+**Confidence.** Every run reports `high` / `low` / `none` plus explicit flags.
+Calm water yields `has_wave=False`, `confidence=none`, NaN metrics and a
+`no_wave_detected` flag — never a number invented from the noise floor. Missing
+RGB yields NaN pocket/foam with `no_rgb_pocket_and_foam_unavailable`, and
+degrades confidence to `low` without touching the geometry metrics.
+
+### 5. Report
+
+`wakepipe report <run>` renders a single page: mean heightmap with the detected
+crest and trough lines, metric table with confidence and flags, cross-sections,
+crest-line profile with its quadratic fit, temporal variance map, foam map (or
+cell-coverage map when RGB is absent), and plane-fit diagnostics. Cells with no
+data are drawn in grey on every map panel so a dropout can never be mistaken for
+a measurement.
+
+## Measurement resolution
+
+Achieved on the synthetic shape suite (`tests/test_metrics.py`), comparing the
+pipeline output against `synth_wake.ground_truth`, which evaluates the analytic
+surface directly and never calls `metrics` — so the comparison is not circular.
+**These are the smallest real wave differences the system can resolve.**
+
+| Metric | Worst error observed | Test tolerance |
+|---|---|---|
+| Crest height | 5 mm | ±20 mm |
+| Face steepness | 5.6 % | ±10 % |
+| Wavelength | 0.35 m (4.4 %) | ±8 % |
+| Usable width | 0.30 m | ±0.50 m |
+| Crest-line curvature | 0.0063 m⁻¹ | ±0.015 m⁻¹ |
+| Crest position (downrange) | 0.13 m | ±0.30 m |
+| Pocket length | 0.25 m | ±0.40 m |
+| Foam fraction on face | 0.025 | ±0.06 |
+
+Measured across five shapes: baseline, big/steep, small/rampy, curved crest, and
+narrow pocket. Wavelength and usable width are quantised by grid cell size
+(5 cm) and section spacing (25 cm) respectively; both errors are one to two
+steps of that quantisation.
+
+Under heavy dropout (95 % point loss on the steep face) crest height holds to
+±50 mm and steepness to ±20 %.
 
 ## Configuration
 
-`configs/default.yaml` documents every knob; a per-capture config need only
-state overrides and is merged over the defaults. Key sections: `capture` (fps,
-units, axes), `convert` (voxel size, block size), `datum` (RANSAC params, ROI
-mask, quality gates), `raster` (cell size, bounds), `temporal` (window).
+`configs/default.yaml` documents every knob; a per-capture config states only
+overrides and is merged over the defaults.
 
-### Axis convention
-
-The ZED export uses the **IMAGE** convention: **X right, Y DOWN, Z forward**.
-Up is therefore `-y`, which is why `capture.up_axis` accepts a sign. Getting
-this backwards silently swaps crests and troughs, so the datum derives the
-up direction from geometry (the camera must sit above the water) and uses
-`capture.up_axis` only as a sanity check.
-
-### Frame rate
-
-The `.xyz` export carries **no timestamps**, so fps cannot be inferred.
-`temporal.window_frames` works without it; `temporal.window_seconds` raises a
-clear error unless `capture.fps` is set.
+**Frame rate.** The `.xyz` export carries **no timestamps**, so fps cannot be
+inferred. `temporal.window_frames` works without it; `temporal.window_seconds`
+raises a clear error unless `capture.fps` is set.
 
 ## Testing
 
@@ -166,46 +229,68 @@ clear error unless `capture.fps` is set.
 .venv/bin/python -m pytest -q
 ```
 
-Tests run entirely on `wakepipe.synth`, an analytic wake generator that emits
-points in the same camera convention as the real export (pitched-down camera,
-Y-down, range-dependent stereo noise), so the datum stage is exercised rather
-than bypassed. Every generator returns its ground truth, so tests assert
-recovered plane normals, camera height, crest sign, and heightmap accuracy
-against known values. No large file is needed and the suite runs in ~2 s.
+53 tests, ~20 s, no large file required. `wakepipe.synth_wake` generates
+parameterised wake surfaces — crest height, wavelength, face steepness,
+crest-line curvature, width, pocket/whitewash with synthetic RGB — in the same
+camera convention as the real export, with range-dependent stereo noise and
+slope-dependent dropout on the steep face. Every generator returns its ground
+truth.
+
+To generate a full synthetic run through the real ingest path:
+
+```bash
+python scripts/make_synthetic_run.py --out data/raw/synthetic_wake.xyz --frames 12
+wakepipe convert data/raw/synthetic_wake.xyz --out data/processed/synth_wake -c configs/synthetic.yaml
+wakepipe datum data/processed/synth_wake -c configs/synthetic.yaml
+wakepipe heightmap data/processed/synth_wake -c configs/synthetic.yaml
+wakepipe metrics data/processed/synth_wake -c configs/synthetic.yaml
+wakepipe report data/processed/synth_wake -c configs/synthetic.yaml
+```
 
 ## Findings from the example capture
 
 `test.xyz` — 35.87 GB, header `Frame,X,Y,Z`, comma-delimited, millimetres.
 
 - **397 frames** (ids 0–396), contiguous and byte-ordered, ~1.58 M points/frame,
-  ~627 M points total, ~90 MB/frame.
-- **No RGB.** Foam segmentation, pocket length and foam fraction (Task 4) are
-  not possible from this export; they need an XYZRGB re-export.
+  **626,382,756 points** total, ~90 MB/frame.
+- **No RGB** — foam segmentation, pocket length and foam fraction are
+  unavailable from this export.
 - **No timestamps**, so no fps.
-- Invalid points are already stripped by the export (no NaN/inf).
+- Invalid points already stripped by the export (no NaN/inf).
 - Range hard-clips at the 20 m ZED limit. Density falls from ~67,000 pts/m² at
-  1–3 m to ~108 pts/m² at 10–20 m; 76% of every frame lies within 3 m.
-- Camera sits **1.03 m above the water**, pitched down ~25.5°, stable across all
-  397 frames — lower than a typical wake-tower mount (2.2–2.7 m).
+  1–3 m to ~108 pts/m² at 10–20 m; 76 % of every frame lies within 3 m.
+- Camera **1.03 m above the water**, pitched down ~25.5°, stable across all
+  frames — lower than a typical wake-tower mount (2.2–2.7 m).
 - Plane-fit residual RMS **15–17 mm**, matching the expected 1–2 cm at ZED 2i
   range.
-- **The capture contains no wake.** Across 40 frames spanning the sequence, the
+- **The capture contains no wake.** Across 40 frames spanning the sequence the
   p1–p99 height spread in the 2–12 m working ROI averages 228 mm and never
-  exceeds 346 mm, against an expected crest height of 0.3–1.0 m. Longitudinal
-  profiles show smooth drift, not crest/trough structure. This is calm water
-  with ~5–10 cm ripples.
-- The final frame (396) is truncated — 775,900 points against the ~1.58 M norm.
+  exceeds 346 mm, against an expected crest height of 0.3–1.0 m. This is calm
+  water with ~5–10 cm ripples — a calm-water test recording, confirmed as such.
+- Frame 396 is truncated (775,900 points) and is excluded automatically.
 
-Tasks 4–5 can be built against this file but **cannot be validated** on it. The
-metrics stage is therefore held until a capture containing an actual wake is
-available.
+It now serves as the pipeline's **negative control**. Run end-to-end
+(`data/processed/full_capture`, 150-frame window) it reports:
+
+```
+wave detected: False (confidence none)
+flags: incoherent_crest_line(step=0.37m)
+sections detected: 16/49
+cleanliness   38.0 mm temporal std
+```
+
+Every geometric metric is absent rather than invented, while datum quality
+stays healthy across all 396 usable frames: residual RMS 16.4 mm median,
+camera height 1.008 m with 25 mm spread, 0 frames flagged. The paired reports
+are `reports/full_capture_report.png` (calm water, no wave) and
+`reports/synth_wake_report.png` (synthetic wake, all metrics recovered).
 
 ### Measured throughput
 
-On a 30-frame slice (46.8 M points): **73.9 MB/s**, 1.47 M points/s, projecting
-to **~8 minutes** for the full 33 GB file. Datum fit runs at 337 ms/frame on the
-2 cm voxel store; rasterisation is ~13 ms/frame. Store cost is ~18 MB/frame
-full-res and ~3 MB/frame voxelised (~7 GB / ~1.2 GB for the whole capture).
+Full 33 GB file: **397 frames in 4.6 min at 129 MB/s** (2.26 M points/s). Datum
+fit ~300 ms/frame on the 2 cm voxel store; rasterisation ~13 ms/frame. Store
+cost ~18 MB/frame full-res and ~3 MB/frame voxelised (~7 GB / ~1.2 GB for the
+whole capture).
 
 ## Git workflow
 

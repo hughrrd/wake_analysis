@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from .config import load_config
-from .pipeline import run_datum, run_heightmap
+from .pipeline import run_datum, run_heightmap, run_metrics
 from .store import convert
 from .xyz_reader import sniff_schema
 
@@ -82,6 +82,18 @@ def cmd_heightmap(args) -> int:
     return 0
 
 
+def cmd_metrics(args) -> int:
+    run_metrics(args.run, load_config(args.config))
+    return 0
+
+
+def cmd_report(args) -> int:
+    from .report import build_report
+    out = build_report(args.run, load_config(args.config), args.out)
+    print(f"[report] wrote {out}")
+    return 0
+
+
 def cmd_plot(args) -> int:
     from .viz import plot_run
     out = plot_run(args.run, args.out)
@@ -127,6 +139,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--full-res", action="store_true")
     _add_common(p)
     p.set_defaults(func=cmd_heightmap)
+
+    p = sub.add_parser("metrics", help="compute wave metrics for a run")
+    p.add_argument("run", type=Path)
+    _add_common(p)
+    p.set_defaults(func=cmd_metrics)
+
+    p = sub.add_parser("report", help="single-page run report")
+    p.add_argument("run", type=Path)
+    p.add_argument("--out", type=Path, default=None)
+    _add_common(p)
+    p.set_defaults(func=cmd_report)
 
     p = sub.add_parser("plot", help="2D overview figure for a run")
     p.add_argument("run", type=Path)

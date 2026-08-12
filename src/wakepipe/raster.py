@@ -144,6 +144,7 @@ class TemporalStack:
     variance: np.ndarray       # (n_fwd, n_lat) float32, m^2; NaN where < min frames
     n_frames: np.ndarray       # (n_fwd, n_lat) int32, contributing frames per cell
     window: int
+    foam: np.ndarray | None = None  # (n_fwd, n_lat) float32 foam fraction, if RGB
 
     @property
     def std(self) -> np.ndarray:

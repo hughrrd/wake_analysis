@@ -57,6 +57,7 @@ class RunMetrics:
     crest_curvature: float = np.nan
     crest_forward_at_peak: float = np.nan
     crest_line_rms: float = np.nan
+    crest_line_step: float = np.nan   # m of downrange drift per section step
     cleanliness_std: float = np.nan     # m, mean temporal std over the face
     pocket_length: float = np.nan
     foam_fraction_on_face: float = np.nan
@@ -301,6 +302,32 @@ def _track_crest(
     return out
 
 
+def _crest_line_step(
+    sections: list[SectionMetrics], spacing: float,
+) -> float:
+    """Median downrange movement of the crest between adjacent sections (m).
+
+    A wave has a coherent crest: its downrange position varies smoothly across
+    the wake. Noise crossing the prominence threshold does not -- on the real
+    calm-water capture this reads 0.375 m per 0.25 m section against 0.050 m
+    for a synthetic wave, which is what separates "a wave" from "some cells
+    happened to clear the threshold".
+    """
+    if len(sections) < 3:
+        return np.nan
+    lat = np.array([s.lateral for s in sections])
+    fwd = np.array([s.crest_forward for s in sections])
+    order = np.argsort(lat)
+    lat, fwd = lat[order], fwd[order]
+
+    dl = np.diff(lat)
+    df = np.abs(np.diff(fwd))
+    adjacent = dl <= spacing * 1.5      # ignore gaps across undetected sections
+    if adjacent.sum() < 2:
+        return np.nan
+    return float(np.median(df[adjacent] / dl[adjacent] * spacing))
+
+
 def _fit_crest_line(lat: np.ndarray, fwd: np.ndarray) -> tuple[float, float, float]:
     """Quadratic fit fwd = a*lat^2 + b*lat + c. Returns (curvature a, vertex, rms)."""
     good = np.isfinite(lat) & np.isfinite(fwd)
@@ -480,6 +507,24 @@ def compute_metrics(
             flags=flags,
         ), table
 
+    # A coherent crest line is what distinguishes a wave from noise that
+    # happened to clear the prominence threshold. Checked before any metric is
+    # reported, so calm water cannot produce a plausible-looking wave.
+    spacing = float(m["section_spacing"])
+    step = _crest_line_step(detected, spacing)
+    if not np.isfinite(step) or step > float(m["max_crest_step"]):
+        flags.append(
+            f"incoherent_crest_line(step={step:.2f}m)" if np.isfinite(step)
+            else "incoherent_crest_line(too_few_sections)"
+        )
+        return RunMetrics(
+            has_wave=False, confidence="none", n_sections=len(sections),
+            n_detected=len(detected), face_fill_fraction=face_fill,
+            crest_line_step=step,
+            cleanliness_std=_cleanliness(hm, variance, cfg, sections),
+            flags=flags,
+        ), table
+
     heights = np.array([s.crest_height for s in detected])
     crest_lat = np.array([s.lateral for s in detected])
     crest_fwd = np.array([s.crest_forward for s in detected])
@@ -523,6 +568,7 @@ def compute_metrics(
         crest_curvature=curvature,
         crest_forward_at_peak=float(crest_fwd[np.nanargmax(heights)]),
         crest_line_rms=line_rms,
+        crest_line_step=step,
         cleanliness_std=_cleanliness(hm, variance, cfg, sections),
         pocket_length=pocket,
         foam_fraction_on_face=foam_frac,
