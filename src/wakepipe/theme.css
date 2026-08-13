@@ -85,6 +85,16 @@ header[data-testid="stHeader"] [data-testid="stToolbar"] {
     display: flex;
     align-items: center;
     flex: 0 0 auto !important;   /* no grow: keep the wordmark beside it */
+    /* Streamlit gives the toolbar a full-bleed width; combined with
+     * flex-shrink 0 above it would fill the whole bar and push the
+     * ::before wordmark and ::after version off the right edge. */
+    width: auto !important;
+}
+/* The toolbar's right-hand group keeps a fixed ~200px width even with all
+ * of its children (actions, deploy, menu) hidden, which strands the
+ * wordmark mid-bar. It never holds anything we keep, so drop the group. */
+header [data-testid="stToolbar"] div:has(> [data-testid="stToolbarActions"]) {
+    display: none !important;
 }
 header[data-testid="stHeader"]::before {
     content: "WAKEPIPE";
