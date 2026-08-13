@@ -206,6 +206,54 @@ def load_or_infer(run_dir: str | Path) -> RunState:
     return infer_state(run_dir)
 
 
+class RunActiveError(RuntimeError):
+    """Refusing to delete a run whose pipeline is currently executing."""
+
+
+class UnsafeRunPathError(ValueError):
+    """The requested deletion target is not a run directory under the root."""
+
+
+def delete_run(name: str, root: str | Path = "data/processed") -> Path:
+    """Delete one run directory under `root`. Returns the deleted path.
+
+    Safety:
+    - `name` must be a bare directory name (no separators, no '..'), and the
+      resolved target must be a direct child of the resolved root, so neither
+      crafted names nor a symlinked run directory can reach outside
+      data/processed/.
+    - A run whose state file says RUNNING is refused: its executor process is
+      writing into the directory right now.
+    """
+    import shutil
+
+    root = Path(root)
+    if not name or Path(name).name != name or name in (".", ".."):
+        raise UnsafeRunPathError(f"not a valid run name: {name!r}")
+
+    target = root / name
+    if not target.is_dir():
+        raise UnsafeRunPathError(f"no such run directory: {target}")
+    if target.is_symlink() or target.resolve().parent != root.resolve():
+        raise UnsafeRunPathError(
+            f"{target} does not resolve to a directory inside {root}"
+        )
+    if not is_run_dir(target):
+        raise UnsafeRunPathError(
+            f"{target} does not look like a run (no state file or manifest)"
+        )
+
+    state = load_or_infer(target)
+    if state.status == RUNNING:
+        raise RunActiveError(
+            f"run {name!r} is currently executing; wait for it to finish "
+            "or fail before deleting"
+        )
+
+    shutil.rmtree(target)
+    return target
+
+
 def is_run_dir(path: Path) -> bool:
     """A directory counts as a run if it holds a state file or a manifest."""
     return path.is_dir() and (

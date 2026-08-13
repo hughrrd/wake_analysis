@@ -388,6 +388,41 @@ def _render_run_detail(run_dir: Path, name: str) -> None:
         with st.expander("Run log"):
             st.code(tail(log, 600), language=None)
 
+    _delete_run_controls(run_dir, name, state)
+
+
+def _delete_run_controls(run_dir: Path, name: str, state) -> None:
+    """Two-step deletion: the run name must be typed back before the button
+    arms. Runs whose pipeline is executing are refused outright."""
+    from wakepipe.runstate import RUNNING, RunActiveError, UnsafeRunPathError, \
+        delete_run
+
+    with st.expander("Delete this run"):
+        if state.status == RUNNING:
+            ui.alert(st, f"{name} is currently executing — it cannot be "
+                         "deleted until it finishes or fails.", "bad")
+            return
+        st.caption(f"Removes `{run_dir}` permanently — the frame store, "
+                   "datum, heightmap and metrics. The report figure under "
+                   "`reports/` is not touched. Type the run name to arm the "
+                   "button.")
+        typed = st.text_input("Run name", key=f"del_confirm_{name}",
+                              placeholder=name,
+                              label_visibility="collapsed")
+        if st.button("Delete run", key=f"del_btn_{name}", type="primary",
+                     disabled=(typed != name)):
+            try:
+                delete_run(name, PROCESSED)
+            except (RunActiveError, UnsafeRunPathError) as exc:
+                ui.alert(st, f"Not deleted: {exc}", "bad")
+                return
+            # Widget keys (the confirm field, Inspect's run selectbox) are left
+            # alone: they cannot be written after instantiation, and both
+            # recompute cleanly on the rerun once the run is gone.
+            st.cache_data.clear()   # cached frames/strips may reference it
+            st.toast(f"Deleted run {name}")
+            st.rerun()
+
 
 # ----------------------------------------------------------------------
 # Tab 3 -- Inspect

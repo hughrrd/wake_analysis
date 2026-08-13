@@ -23,6 +23,7 @@
     --wp-red: #e5534b;
     --wp-font: "Inter", -apple-system, "Segoe UI", "Helvetica Neue", sans-serif;
     --wp-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --wp-header-h: 3rem;
 }
 
 /* ---------- base ---------- */
@@ -33,7 +34,13 @@ html, body, [data-testid="stAppViewContainer"], .stApp {
     color: var(--wp-text);
 }
 
-.block-container { padding-top: 1.6rem; max-width: 1280px; }
+/* The app header is absolutely positioned at the top, so the content column
+ * must clear its full height itself — otherwise the tab row renders half
+ * hidden beneath the bar. */
+.block-container {
+    padding-top: calc(var(--wp-header-h) + 1.3rem) !important;
+    max-width: 1280px;
+}
 
 [data-testid="stSidebar"] {
     background-color: #121419;
@@ -46,34 +53,72 @@ h2 { font-size: 1.1rem  !important; font-weight: 700 !important; }
 h3 { font-size: 0.95rem !important; font-weight: 600 !important; }
 h1, h2, h3 { letter-spacing: -0.01em; padding-bottom: 0.2rem !important; }
 
-/* ---------- chrome: replace Streamlit's header with a product bar ---------- */
+/* ---------- chrome: replace Streamlit's header with a product bar ----------
+ *
+ * Hide the toolbar's CONTENTS (menu, deploy, status), never the toolbar
+ * itself: [data-testid="stToolbar"] also contains stExpandSidebarButton, the
+ * only control that can reopen a collapsed sidebar. Hiding the whole toolbar
+ * strands the user with no way to bring the sidebar back.
+ */
 
-#MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"],
-[data-testid="stStatusWidget"], .stAppDeployButton { display: none !important; }
+#MainMenu, footer, [data-testid="stDecoration"], [data-testid="stStatusWidget"],
+[data-testid="stToolbarActions"], [data-testid="stMainMenu"],
+.stAppDeployButton { display: none !important; }
 
-header[data-testid="stHeader"] {
+/* Doubled testid selector: Streamlit's own emotion classes carry two class
+ * names (.stAppHeader.st-emotion-cache-*), which outranks a single
+ * attribute selector, so the height would silently stay at the default. */
+.stApp header[data-testid="stHeader"] {
     background: #0b0d11;
     border-bottom: 1px solid var(--wp-border);
-    height: 2.9rem;
+    height: var(--wp-header-h) !important;
+    min-height: var(--wp-header-h) !important;
     display: flex;
     align-items: center;
-    padding: 0 1.25rem;
+    padding: 0 1.25rem 0 0.6rem;
+}
+/* Flex order: [reopen chevron][WAKEPIPE][version]. The toolbar (holding the
+ * chevron) must join the flex flow instead of floating over the bar. */
+header[data-testid="stHeader"] [data-testid="stToolbar"] {
+    position: static !important;
+    order: 1;
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto !important;   /* no grow: keep the wordmark beside it */
 }
 header[data-testid="stHeader"]::before {
     content: "WAKEPIPE";
+    order: 2;
     font-family: var(--wp-font);
     font-weight: 800;
     font-size: 0.9rem;
     letter-spacing: 0.38em;
     color: var(--wp-text);
+    margin-left: 0.4rem;
 }
 /* ::after carries the version; content is injected from Python. */
 header[data-testid="stHeader"]::after {
+    order: 3;
     font-family: var(--wp-mono);
     font-size: 0.68rem;
     color: var(--wp-muted);
     margin-left: 0.7rem;
     padding-top: 0.15rem;
+}
+
+/* Sidebar reopen (in the header when collapsed) and collapse (in the sidebar,
+ * shown on hover) controls, styled to the theme. */
+[data-testid="stExpandSidebarButton"],
+[data-testid="stSidebarCollapseButton"] button {
+    color: var(--wp-muted) !important;
+    border-radius: 6px;
+}
+/* Always show the collapse control (Streamlit reveals it only on hover). */
+[data-testid="stSidebarCollapseButton"] { visibility: visible !important; }
+[data-testid="stExpandSidebarButton"]:hover,
+[data-testid="stSidebarCollapseButton"] button:hover {
+    color: var(--wp-accent) !important;
+    background: rgba(77, 163, 255, 0.1) !important;
 }
 
 /* ---------- tabs ---------- */
