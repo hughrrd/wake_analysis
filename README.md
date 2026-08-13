@@ -146,7 +146,7 @@ wakepipe report data/processed/synth_wake -c configs/synthetic.yaml
 | 5 — Visualisation & report | done |
 | GUI (Streamlit) | done |
 
-All stages are validated by a synthetic-wake test suite (90 tests, ~25 s, no
+All stages are validated by a synthetic-wake test suite (132 tests, ~26 s, no
 large file needed) and have been run end-to-end on both a synthetic wake and the
 real calm-water capture.
 
@@ -318,7 +318,7 @@ raises a clear error unless `capture.fps` is set.
 .venv/bin/python -m pytest -q
 ```
 
-90 tests, ~25 s, no large file required. `wakepipe.synth_wake` generates
+132 tests, ~26 s, no large file required. `wakepipe.synth_wake` generates
 parameterised wake surfaces — crest height, wavelength, face steepness,
 crest-line curvature, width, pocket/whitewash with synthetic RGB — in the same
 camera convention as the real export, with range-dependent stereo noise and

@@ -24,6 +24,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 # Absolute imports, not relative: Streamlit executes this file as a top-level
 # script, where a relative import has no parent package.
+from wakepipe import gui_filepick as fp  # noqa: E402
 from wakepipe import gui_theme as ui  # noqa: E402
 from wakepipe.config import DEFAULT_CONFIG_PATH, load_config  # noqa: E402
 from wakepipe.pipeline import load_heightmap  # noqa: E402
@@ -42,18 +43,6 @@ REPORTS = Path("reports")
 # ----------------------------------------------------------------------
 # helpers
 # ----------------------------------------------------------------------
-
-def _human_size(path: Path) -> str:
-    try:
-        n = path.stat().st_size
-    except OSError:
-        return "?"
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024:
-            return f"{n:.1f} {unit}"
-        n /= 1024
-    return f"{n:.1f} PB"
-
 
 def _config_choices() -> list[Path]:
     return sorted(CONFIGS.glob("*.yaml")) if CONFIGS.is_dir() else []
@@ -105,23 +94,79 @@ def _wave_pill_or_dash(m: dict) -> str:
 # Tab 1 -- New Run
 # ----------------------------------------------------------------------
 
-def tab_new_run() -> None:
-    ui.section(st, "Source")
-    source = st.text_input(
-        "Source point cloud (.xyz)",
-        value=st.session_state.get("last_source", ""),
-        placeholder="data/raw/capture.xyz",
-        help="Path on this machine. These files are tens of GB, so there is no "
-             "upload widget -- the pipeline streams the file in place.",
-    )
-    src_path = Path(source) if source else None
-    if source:
-        if src_path.exists():
+_SRC_KEY = "src_input"
+
+
+def _browse_source() -> None:
+    """Browse button on_click. Callbacks run before the rerun instantiates
+    widgets, which is the only moment the text input's state may be written."""
+    initial = st.session_state.get("wp_last_dir") or fp.load_last_dir()
+    if initial is None:
+        info = fp.validate_source(st.session_state.get(_SRC_KEY, ""))
+        if info and info.exists:
+            initial = info.path.parent
+    path, err = fp.choose_file(initial_dir=initial)
+    if path:
+        st.session_state[_SRC_KEY] = path
+        st.session_state["wp_last_dir"] = Path(path).parent
+        fp.save_last_dir(Path(path).parent)
+    if err:
+        st.session_state["_browse_err"] = err
+
+
+def _source_input() -> fp.SourceInfo | None:
+    """Path text input plus a native-dialog Browse button. The dialog only
+    ever returns a path -- the file itself never crosses the websocket."""
+    # Seed once from the previously launched run; after instantiation the
+    # keyed widget owns its own state.
+    st.session_state.setdefault(_SRC_KEY, st.session_state.get("last_source", ""))
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        source = st.text_input(
+            "Source point cloud (.xyz)",
+            key=_SRC_KEY,
+            placeholder="data/raw/capture.xyz",
+            help="Path on this machine. These files are tens of GB, so there "
+                 "is no upload widget -- the pipeline streams the file in "
+                 "place.",
+            width="stretch",
+        )
+        st.button(
+            "Browse…", key="browse_src", on_click=_browse_source,
+            help="Native chooser on the machine running the GUI, filtered to "
+                 ".xyz. For other extensions, type or paste the path.",
+        )
+    err = st.session_state.pop("_browse_err", None)
+    if err:
+        # Cancel is silent; only a dialog that could not run (headless
+        # server, remote session, timeout) surfaces this hint.
+        st.caption(f"Browse unavailable — {err}. Enter the path manually.")
+
+    info = fp.validate_source(source)
+    if info:
+        shown = fp.middle_truncate(str(info.path))
+        if info.ok:
             st.markdown(
                 f'{ui.pill("found", "ok")} <span class="wp-mono wp-dim">'
-                f'{_human_size(src_path)}</span>', unsafe_allow_html=True)
+                f'{fp.human_size(info.size or 0)} · {shown}</span>',
+                unsafe_allow_html=True)
+        elif info.is_file:
+            ui.alert(st, f"Not readable: {shown}", "bad")
+        elif info.exists:
+            ui.alert(st, f"Not a file: {shown}", "bad")
         else:
-            ui.alert(st, f"Not found: {source}", "bad")
+            ui.alert(st, f"Not found: {shown}", "bad")
+        if info.warn_ext:
+            st.warning(f"Extension is not `{fp.SOURCE_EXT}` — the pipeline "
+                       "expects a ZED point-cloud export. Proceed only if "
+                       "this really is one.")
+    return info
+
+
+def tab_new_run() -> None:
+    ui.section(st, "Source")
+    info = _source_input()
+    source = str(info.path) if info else ""
+    src_path = info.path if info else None
 
     col1, col2 = st.columns(2)
     with col1:
