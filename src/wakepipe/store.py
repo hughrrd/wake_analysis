@@ -73,7 +73,9 @@ def frame_filename(frame_id: int) -> str:
 def mean_row_bytes(path: str | Path, sample_bytes: int = 1 << 20) -> float:
     """Mean bytes per data row, from a sample of the file's head."""
     with open(path, "rb") as fh:
-        fh.readline()  # header
+        line = fh.readline()  # header
+        while line.lstrip().startswith(b"#"):   # ZED SDK comment header
+            line = fh.readline()
         buf = fh.read(sample_bytes)
     cut = buf.rfind(b"\n")
     if cut <= 0:
