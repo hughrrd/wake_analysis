@@ -149,3 +149,28 @@ synthetic crest and rejects this strongly curved near-field one. The gate was
 deliberately left untouched. A multi-frame capture (temporal coherence) or an
 explicit decision to admit high-curvature crest lines would be needed before
 certifying these numbers as a wave.
+
+## Update 2026-08-26 (later): smoothness-based crest gate
+
+The step-magnitude coherence gate was replaced by a smoothness gate: the
+detected crest points are fit with a quadratic and a symmetric V (whichever
+fits better) and a wave requires fit RMS ≤ 0.15 m, ≥ 40 % of sections, and no
+long same-sign residual runs. Negative controls re-run before/after:
+
+| run | old gate | new gate |
+|---|---|---|
+| calm water (`data/processed/test`) | False / none (step 0.31 m) | **False / none** (`sparse_crest_line` 33 % < 40 %; fit RMS 0.505 m would also reject at 3.4× the gate) |
+| synthetic wake (`data/processed/synth_wake`) | True / high | **True / high** (quadratic, fit RMS 0.044 m, sign run 2; metrics unchanged) |
+
+**zed_single_2026-08-26_flat still reports `has_wave = False`** — but now by
+8 mm: the V model (slope 0.604, vertex lat +0.35 m, offset 4.21 m) fits the
+33 detected crests at **RMS 0.158 m against the 0.150 m default**, with the
+other two gates passing cleanly (100 % of sections, longest sign run 6 ≤ 8,
+step median 0.20 m retained as `crest_step_median`). The implied half-angle is
+`crest_angle_deg` ≈ 58.9°. The 0.158 m residual is distributed crest texture
+(single frame; excursions ±0.35 m at the rounded vertex and near lat −2), not
+model mismatch — a rounded-V/hyperbola fit only reaches 0.157 m. For scale,
+calm water reads 0.505 m on the same statistic. Whether 0.15 m is the right
+boundary inside that 0.16-vs-0.51 gap — or whether certification should wait
+for a multi-frame capture — is deliberately left as a decision, not tuned
+away; no certified metrics exist yet for this frame.

@@ -151,7 +151,7 @@ wakepipe report data/processed/synth_wake -c configs/synthetic.yaml
 | 5 — Visualisation & report | done |
 | GUI (Streamlit) | done |
 
-All stages are validated by a synthetic-wake test suite (144 tests, ~26 s, no
+All stages are validated by a synthetic-wake test suite (149 tests, ~27 s, no
 large file needed) and have been run end-to-end on a synthetic wake, the real
 calm-water capture, and a single-frame ZED SDK export.
 
@@ -298,15 +298,31 @@ Four detection subtleties, each found by the synthetic suite or the negative con
   coherence gate below. Above `metrics.max_edge_pinned_fraction` of
   edge-pinned sections, no wave is reported
   (`crest_line_pinned_at_window_edge`).
-- **A wave needs a coherent crest line.** Prominence alone is not enough: on the
-  real calm-water capture 16 of 49 sections crossed the 8 cm threshold at the
-  edges of the field of view, while the crest position wandered 3.1 → 6.6 m
-  across 2.5 m of lateral span. The crest's downrange drift per section step
-  (`crest_line_step`) separates the two cleanly — 0.375 m on calm-water noise
-  against 0.050 m on a synthetic wave — and a run above `metrics.max_crest_step`
-  reports no wave at all.
+- **A wave needs a smooth crest line — smoothness, not step size.** Prominence
+  alone is not enough: on the real calm-water capture 16 of 49 sections crossed
+  the 8 cm threshold while the crest wandered 3.1 → 6.6 m. But a real wake
+  crest is a V/horseshoe, so its raw downrange step between sections is the
+  V's angle, not noise (the 2026-08-26 wake steps 0.20 m per section as
+  smoothly as calm water steps 0.31 m randomly). The gate therefore fits the
+  detections with a quadratic AND a symmetric V (whichever fits better) and
+  requires: residual RMS ≤ `metrics.crest_fit_rms_max`, at least
+  `metrics.crest_min_sections_fraction` of sections detected, and residuals
+  that flip sign like noise around a good fit instead of wandering (longest
+  same-sign run ≤ `metrics.crest_sign_run_max`, sub-cell residuals ignored).
+  Reference numbers: calm water reads 0.51 m fit RMS at 33 % of sections; the
+  2026-08-26 wake reads 0.16 m at 100 %; a synthetic wake 0.04 m. The raw step
+  is still reported (`crest_step_median`) but no longer gates. The fitted
+  model also yields `crest_angle_deg` — the V's half-angle from the track —
+  and metrics on a curved crest are measured along the crest's local normal
+  (face steepness, wavelength) and along the crest curve (pocket length), not
+  along the downrange axis.
 
-**Confidence.** Every run reports `high` / `low` / `none` plus explicit flags.
+**Confidence.** Every run reports `high` / `medium` / `low` / `none` plus
+explicit flags. Two structural caps sit above the flag-based level and are
+stated on the report next to the value: a **1-frame window can never exceed
+`low`** (no temporal evidence), and a **`calibration_corrected` run can never
+exceed `medium`** (heights include a fitted error model). The binding rule is
+recorded in `confidence_cap`.
 Calm water yields `has_wave=False`, `confidence=none`, NaN metrics and a
 `no_wave_detected` flag — never a number invented from the noise floor. Missing
 RGB yields NaN pocket/foam with `no_rgb_pocket_and_foam_unavailable`, and
@@ -362,7 +378,7 @@ raises a clear error unless `capture.fps` is set.
 .venv/bin/python -m pytest -q
 ```
 
-144 tests, ~26 s, no large file required. `wakepipe.synth_wake` generates
+149 tests, ~27 s, no large file required. `wakepipe.synth_wake` generates
 parameterised wake surfaces — crest height, wavelength, face steepness,
 crest-line curvature, width, pocket/whitewash with synthetic RGB — in the same
 camera convention as the real export, with range-dependent stereo noise and
