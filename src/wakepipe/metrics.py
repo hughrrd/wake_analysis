@@ -525,6 +525,28 @@ def compute_metrics(
             flags=flags,
         ), table
 
+    # A crest sitting on the far edge of the search window is not a crest: the
+    # surface is still rising when the window ends, so the real maximum lies
+    # outside face_region -- or the "crest" is monotone reconstruction
+    # distortion (the ZED single-frame capture bows upward with range). Such a
+    # line also reads crest_line_step = 0, so the coherence gate above cannot
+    # catch it. If most of the line hugs an edge, no wave is reported.
+    cell = float(fwd[1] - fwd[0]) if len(fwd) > 1 else 0.0
+    pinned = float(np.mean([
+        s.crest_forward >= fwd[-1] - cell - 1e-9
+        or s.crest_forward <= fwd[0] + cell + 1e-9
+        for s in detected
+    ]))
+    if pinned > float(m["max_edge_pinned_fraction"]):
+        flags.append(f"crest_line_pinned_at_window_edge({pinned:.0%}_of_sections)")
+        return RunMetrics(
+            has_wave=False, confidence="none", n_sections=len(sections),
+            n_detected=len(detected), face_fill_fraction=face_fill,
+            crest_line_step=step,
+            cleanliness_std=_cleanliness(hm, variance, cfg, sections),
+            flags=flags,
+        ), table
+
     heights = np.array([s.crest_height for s in detected])
     crest_lat = np.array([s.lateral for s in detected])
     crest_fwd = np.array([s.crest_forward for s in detected])

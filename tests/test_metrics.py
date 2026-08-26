@@ -121,6 +121,25 @@ def test_curvature_separates_straight_from_curling(wake_cfg):
 # negative control and degradation
 # ----------------------------------------------------------------------
 
+def test_monotone_rise_to_window_edge_is_not_a_wave(wake_cfg):
+    """A surface still rising when face_region ends (the long-range stereo
+    bowl of the single-frame ZED capture) must not report the window edge as a
+    crest. Such a line reads crest step = 0, so only the edge gate catches it."""
+    from wakepipe.raster import Heightmap, grid_edges
+
+    lat_edges, fwd_edges, cell = grid_edges(wake_cfg)
+    fwd_c = 0.5 * (fwd_edges[:-1] + fwd_edges[1:])
+    z = np.tile((0.06 * (fwd_c - fwd_c[0]))[:, None],
+                (1, len(lat_edges) - 1)).astype(np.float32)
+    hm = Heightmap(z, np.ones_like(z, dtype=np.int32), lat_edges, fwd_edges, cell)
+
+    summary, table = compute_metrics(hm, wake_cfg)
+    assert summary.has_wave is False
+    assert summary.confidence == "none"
+    assert any("pinned_at_window_edge" in f for f in summary.flags)
+    assert np.isnan(summary.crest_height)
+
+
 def test_calm_water_yields_no_wave_not_garbage(wake_cfg):
     """The negative control: still water must report absence, with a flag."""
     summary, table, _ = build(WakeParams(seed=21), wake_cfg, flat=True)

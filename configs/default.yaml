@@ -90,6 +90,13 @@ metrics:
   # than this per section step, the "detections" are noise and no wave is
   # reported. Real calm water reads 0.375 here; a synthetic wave reads 0.050.
   max_crest_step: 0.15
+  # A crest on the far edge of face_region means the surface was still rising
+  # when the search window ended -- the real maximum is outside the window, or
+  # the rise is monotone stereo distortion, and either way it is not a
+  # measured crest. Above this fraction of edge-pinned sections, no wave is
+  # reported. (An edge-pinned line reads crest step = 0, so max_crest_step
+  # alone cannot catch it.)
+  max_edge_pinned_fraction: 0.5
   usable_width_fraction: 0.5 # width where crest height >= this * peak
   # A wake is a periodic train, so an off-centre section can lock onto the
   # neighbouring period's crest. Sections are measured by following one ridge
