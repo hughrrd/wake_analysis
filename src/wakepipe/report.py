@@ -22,6 +22,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.gridspec import GridSpec  # noqa: E402
 
 from .config import Config, load_config  # noqa: E402
+from .flatten import FlattenModel, flatten_enabled  # noqa: E402
 from .metrics import compute_metrics  # noqa: E402
 from .pipeline import load_heightmap  # noqa: E402
 
@@ -69,6 +70,11 @@ def build_report(
     hm = stack.mean
     summary, table = compute_metrics(hm, cfg, variance=stack.variance,
                                      foam=stack.foam)
+    # The stored heightmap already contains the flatten correction; the report
+    # must say so everywhere a height could be read as a raw measurement.
+    flat_model = FlattenModel.load(root) if flatten_enabled(cfg) else None
+    if flat_model is not None:
+        summary.flags.append("calibration_corrected")
     datum = pd.read_parquet(root / "datum.parquet")
     with open(root / "manifest.json") as fh:
         meta = json.load(fh)
@@ -76,8 +82,10 @@ def build_report(
     detected = table[table["detected"]] if len(table) else table
     lim = _sym_limit(hm.z)
 
-    fig = plt.figure(figsize=(17.5, 13.5))
-    gs = GridSpec(3, 3, figure=fig, height_ratios=[1.5, 1.0, 0.95],
+    n_rows = 4 if flat_model is not None else 3
+    ratios = [1.5, 1.0, 0.95] + ([0.75] if flat_model is not None else [])
+    fig = plt.figure(figsize=(17.5, 13.5 + (3.4 if flat_model is not None else 0)))
+    gs = GridSpec(n_rows, 3, figure=fig, height_ratios=ratios,
                   hspace=0.42, wspace=0.30)
 
     # ---- 1. mean heightmap with crest line ----------------------------
@@ -255,10 +263,73 @@ def build_report(
     ax.set(xlabel="frame", title="Datum quality")
     ax.grid(alpha=0.3)
 
+    # ---- 9. flatten calibration panels (only when the stage ran) -------
+    if flat_model is not None:
+        d = flat_model.diagnostics
+        us = flat_model.u_scale
+
+        ax = fig.add_subplot(gs[3, 0])
+        u = np.linspace(-us, us, 200)
+        ax.plot(np.degrees(u), flat_model.theta(u) * 1000, lw=1.8,
+                color="#b71c1c")
+        ax.axhline(0, color="k", lw=0.7)
+        ax.set(xlabel="image azimuth (deg, starboard +)",
+               ylabel="theta (mrad)",
+               title="Fitted calibration error theta(u)\n"
+                     "correction = theta × range, SUBTRACTED from all heights")
+        ax2 = ax.twinx()
+        ax2.set_ylim(np.array(ax.get_ylim()) / 1000 * 10 * 100)
+        ax2.set_ylabel("correction at 10 m range (cm)")
+        ax.grid(alpha=0.3)
+
+        ax = fig.add_subplot(gs[3, 1])
+        pre, post = d.get("band_medians_pre", {}), d.get("band_medians_post", {})
+        lats = sorted(int(k) for k in pre)
+        pv = [pre[f"{c:+d}"] for c in lats]
+        qv = [post[f"{c:+d}"] for c in lats]
+        ax.axhspan(-5, 5, color="#1b5e20", alpha=0.10, label="±5 cm target")
+        ax.plot(lats, [v * 100 if v is not None else np.nan for v in pv],
+                "o-", lw=1.6, color="#e65100", label="before")
+        ax.plot(lats, [v * 100 if v is not None else np.nan for v in qv],
+                "o-", lw=1.6, color="#1b5e20", label="after")
+        ax.axhline(0, color="k", lw=0.7)
+        ax.set(xlabel="lateral band centre (m)", ylabel="median height (cm)",
+               title="Far-field band medians (fwd 8–18 m)\nbefore / after correction")
+        ax.legend(fontsize=8)
+        ax.grid(alpha=0.3)
+
+        ax = fig.add_subplot(gs[3, 2])
+        ax.axis("off")
+        box = d.get("correction_in_wake_box", {})
+        ca = d.get("correction_at", {})
+        lines = [
+            ("fit region", d.get("fit_region", "?")),
+            ("fit points", f"{d.get('n_fit_points', 0):,}"),
+            ("flat-water RMS", f"{d.get('pre_rms_m', np.nan) * 1000:.0f} → "
+                               f"{d.get('post_rms_m', np.nan) * 1000:.0f} mm"),
+        ] + [(f"corr @ {k}", _fmt(v * 100 if v is not None else np.nan,
+                                  " cm", 1)) for k, v in ca.items()] + [
+            ("corr in wake box", f"{box.get('min_m', np.nan) * 100:+.0f} … "
+                                 f"{box.get('max_m', np.nan) * 100:+.0f} cm"),
+        ]
+        y = 0.95
+        ax.text(0.0, y, "CALIBRATION CORRECTION (flatten)", fontsize=10,
+                weight="bold", va="top", color="#b71c1c")
+        y -= 0.11
+        for key, val in lines:
+            ax.text(0.0, y, key, fontsize=8.5, va="top")
+            ax.text(1.0, y, str(val), fontsize=8.5, va="top", ha="right")
+            y -= 0.085
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+
     flagged = int((~datum.ok).sum())
     short = meta.get("n_frames", 0) - meta.get("n_frames_ok", 0)
+    banner = ("*** CALIBRATION CORRECTED — a fitted stereo-error model was "
+              "subtracted from every height; not a raw measurement ***\n"
+              if flat_model is not None else "")
     fig.suptitle(
-        f"wakepipe run report — {root.name}\n"
+        f"{banner}wakepipe run report — {root.name}\n"
         f"{meta['n_frames']} frames ({short} excluded at ingest), "
         f"{meta['total_points']:,} points, rgb={meta['has_rgb']}   |   "
         f"averaging window: {window_label(stack)}   |   "
