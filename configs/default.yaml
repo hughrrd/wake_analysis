@@ -53,6 +53,28 @@ datum:
     max_residual_rms: 0.05      # m
     max_tilt_deviation_deg: 5.0 # vs. the sequence median normal
 
+# Optional calibration-correction stage between datum and heightmap. Fits a
+# per-image-column elevation-angle error h_err = theta(u) * range on water
+# that should be flat, then subtracts it everywhere (wake included). Built for
+# the 2026-08-26 single-frame capture's starboard ramp
+# (docs/findings/2026-08-26-single-frame.md). This is a calibration PATCH:
+# leave it off unless a capture shows that signature, and note that every
+# corrected run carries a `calibration_corrected` flag.
+flatten:
+  enabled: false
+  poly_degree: 3       # theta(u) polynomial order (u = normalized image column)
+  fit_region:
+    # Flat water = outside the wake box (|lat| <= wake_lat_exclude AND
+    # fwd <= wake_fwd_max), within the forward band. fwd_max keeps the
+    # far-range bowl (beyond ~19 m) out of the model rather than fitting it.
+    wake_lat_exclude: 3.0
+    wake_fwd_max: 10.0
+    fwd_min: 1.0
+    fwd_max: 18.0
+  huber_delta: 0.05    # m; Huber loss threshold for the robust fit
+  iterations: 12       # IRLS reweighting iterations
+  subsample: 2000000   # points pooled across frames for the fit (0 = all)
+
 raster:
   cell_size: 0.03      # m
   bounds:

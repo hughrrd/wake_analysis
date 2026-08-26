@@ -16,6 +16,7 @@ import pandas as pd
 
 from .config import Config
 from .datum import PlaneFit, fit_datum, flag_outlier_tilts
+from .flatten import FlattenModel, camera_azimuth, fit_flatten, flatten_enabled
 from .metrics import compute_metrics, foam_from_rgb
 from .raster import (
     Heightmap, TemporalStack, rasterize, rasterize_scalar, temporal_average,
@@ -75,6 +76,83 @@ def _frame_to_heightmap(xyz: np.ndarray, fit: PlaneFit, cfg: Config) -> Heightma
     return rasterize(fit.frame.project(xyz.astype(np.float64)), cfg)
 
 
+def run_flatten(
+    root: str | Path, cfg: Config, *, voxel: bool = True, log=print
+) -> FlattenModel | None:
+    """Fit the per-image-column calibration correction; write flatten.json.
+
+    Opt-in via flatten.enabled -- returns None (and writes nothing) when off,
+    so existing runs are untouched. The fit pools every frame that passed the
+    datum gate, projected through its own stored plane fit.
+    """
+    root = Path(root)
+    if not flatten_enabled(cfg):
+        log("[flatten] disabled in config -- skipped")
+        return None
+    if not (root / "datum.parquet").exists():
+        raise RuntimeError("run `wakepipe datum` before `wakepipe flatten`")
+    datum = pd.read_parquet(root / "datum.parquet")
+    ok = datum[datum.ok]
+    if ok.empty:
+        raise RuntimeError("no frames passed the datum quality gate")
+
+    man = Manifest(root)
+    paths = {int(Path(p).stem.split("_")[-1]): p
+             for p in man.paths(voxel=voxel and bool(cfg.section("convert",
+                                                                 "voxel_size")))}
+    t0 = time.perf_counter()
+    xyz_all, proj_all = [], []
+    for row in ok.itertuples():
+        fid = int(row.frame_id)
+        if fid not in paths:
+            continue
+        frame = load_frame(paths[fid])
+        xyz = frame.xyz.astype(np.float64)
+        xyz_all.append(xyz)
+        proj_all.append(_rebuild_fit(row).frame.project(xyz))
+    xyz_cat, proj_cat = np.concatenate(xyz_all), np.concatenate(proj_all)
+
+    cap = int(cfg.section("flatten", "subsample") or 0)
+    if cap and len(xyz_cat) > cap:
+        keep = np.random.default_rng(0).choice(len(xyz_cat), cap, replace=False)
+        xyz_cat, proj_cat = xyz_cat[keep], proj_cat[keep]
+
+    model = fit_flatten(xyz_cat, proj_cat, cfg)
+    model.save(root)
+    elapsed = time.perf_counter() - t0
+
+    d = model.diagnostics
+    log(f"[flatten] fit on {d['n_fit_points']:,} flat-water points "
+        f"({len(xyz_all)} frame(s)) in {elapsed:.1f}s")
+    log(f"[flatten] fit region: {d['fit_region']}")
+    log(f"[flatten] theta(u) coeffs {np.round(model.coeffs, 5).tolist()} "
+        f"(u_scale {model.u_scale:.3f} rad)")
+    log(f"[flatten] flat-water residual RMS: {d['pre_rms_m'] * 1000:.0f} mm "
+        f"-> {d['post_rms_m'] * 1000:.0f} mm")
+    log("[flatten] far-field band medians (cm), fwd 8-18 m, pre -> post:")
+    pre, post = d["band_medians_pre"], d["band_medians_post"]
+    worst = 0.0
+    for k in pre:
+        a, b = pre[k], post[k]
+        if a is None or b is None:
+            continue
+        worst = max(worst, abs(b))
+        log(f"          lat {k:>3} m: {a * 100:+6.1f} -> {b * 100:+6.1f}")
+    verdict = "OK" if worst <= 0.05 else "EXCEEDS +/-5 cm"
+    log(f"[flatten] worst corrected band median: {worst * 100:.1f} cm ({verdict})")
+    box = d["correction_in_wake_box"]
+    if box["median_m"] is not None:
+        log(f"[flatten] correction inside wake box: "
+            f"{box['min_m'] * 100:+.1f} .. {box['max_m'] * 100:+.1f} cm "
+            f"(median {box['median_m'] * 100:+.1f})")
+    return model
+
+
+def _load_flatten(root: Path, cfg: Config) -> FlattenModel | None:
+    """The correction to apply during rasterisation, or None when off."""
+    return FlattenModel.load(root) if flatten_enabled(cfg) else None
+
+
 def run_heightmap(
     root: str | Path, cfg: Config, *, voxel: bool = True, log=print
 ) -> TemporalStack:
@@ -112,6 +190,13 @@ def run_heightmap(
              for p in man.paths(voxel=voxel and bool(cfg.section("convert",
                                                                 "voxel_size")))}
 
+    flatten_model = _load_flatten(root, cfg)
+    if flatten_model is not None:
+        u = np.linspace(-flatten_model.u_scale, flatten_model.u_scale, 101)
+        peak = float(np.max(np.abs(flatten_model.theta(u))))
+        log(f"[heightmap] applying flatten calibration correction "
+            f"(|theta| up to {peak * 1000:.0f} mrad)")
+
     maps: list[Heightmap] = []
     foams: list[np.ndarray] = []
     used_ids: list[int] = []
@@ -123,6 +208,9 @@ def run_heightmap(
         fit = _rebuild_fit(row)
         xyz = frame.xyz.astype(np.float64)
         proj = fit.frame.project(xyz)
+        if flatten_model is not None:
+            proj[:, 2] -= flatten_model.correction(
+                camera_azimuth(xyz, cfg), np.linalg.norm(xyz, axis=1))
         maps.append(rasterize(proj, cfg))
         used_ids.append(fid)
         if frame.rgb is not None:
@@ -209,6 +297,10 @@ def run_metrics(root: str | Path, cfg: Config, *, log=print):
     summary, table = compute_metrics(
         stack.mean, cfg, variance=stack.variance, foam=stack.foam,
     )
+    # Heights in this run include a fitted calibration correction; no reader
+    # of metrics.json may mistake them for a raw measurement.
+    if flatten_enabled(cfg):
+        summary.flags.append("calibration_corrected")
     table.to_csv(root / "metrics.csv", index=False)
     payload = summary.to_dict()
     payload["run"] = root.name
