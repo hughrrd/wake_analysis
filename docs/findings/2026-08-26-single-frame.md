@@ -1,0 +1,106 @@
+# 2026-08-26 single-frame ZED capture — starboard ramp diagnostics
+
+**Capture:** `data/raw/zed_single_2026-08-26.xyz` (copy of
+`point_cloud_XZY_43361566_1200_26-08-2026-09-38-01.xyz`), one ZED X frame
+(SN 43361566), 2,302,790 points, metres, RIGHT_HANDED_Y_UP, no RGB, no
+timestamps. Run: `data/processed/zed_single_2026-08-26` with
+`configs/zed_single_frame.yaml`. Diagnostic figures:
+`~/Work - Yamaha/Wake Files/wakepipe_review/`.
+
+## What the pipeline produced
+
+- Datum (fit region `3<=|lat|<=6 m, fwd 1-5 m, range<=8 m`, i.e. the
+  near-field flanks): normal (+0.063, +0.720, +0.692), camera **2.363 m**
+  above water, inlier RMS **11.5 mm**, inlier fraction 0.50. In practice
+  RANSAC locked onto the **port** flank, which is the only genuinely planar
+  water in the frame.
+- `has_wave = False`, `confidence = none`, flag
+  `incoherent_crest_line(step=0.15m)`. All 33/33 sections detect a crest
+  (0.28–0.95 m, horseshoe line peaking at fwd ≈ 4.8 m, steepness ~0.55) but
+  the line's drift per 0.25 m section step (0.154 m) is just over the 0.15
+  coherence gate. No geometric metric was reported.
+
+## The ramp, quantified
+
+All heights are relative to the run's own datum, in its level frame
+(lateral starboard-positive, forward downrange).
+
+**Per-band medians** (1 m forward bins, ±0.5 m lateral bands): the port bands
+lat −8/−6 m sit at **−20…+10 cm** from fwd 5 m out to ~19 m — planar water.
+Height then rises monotonically with lateral position at every range:
+centreline +38…+96 cm, lat +4 m ≈ +80…+143 cm, lat +8 m ≈ +167…+194 cm,
+lat +10 m ≈ +217…+224 cm. Beyond fwd ≈ 19 m **every** band rises (port
+reaches +34…+51 cm by 21–22.5 m) — a separate far-range bowl on top.
+
+**Bilinear far-field fits** (fwd > 8 m, `h = a + b·lat + c·fwd + d·lat·fwd`):
+
+| region | a | b (lat) | c (fwd) | d (lat·fwd) | residual RMS |
+|---|---|---|---|---|---|
+| all lateral | +0.513 | +0.142 | +0.015 | −0.0031 | **227 mm** |
+| port (lat<0) | −0.035 | +0.046 | +0.032 | +0.0009 | 104 mm |
+| stbd (lat>0) | −0.266 | +0.228 | +0.050 | −0.0029 | 94 mm |
+
+One bilinear surface does **not** describe the field (227 mm RMS); the lateral
+slope grows from ~0.05 on port to ~0.23 on starboard. There is no sharp
+transition lateral: the far-field mean height is smoothly monotone from
+−21.5 cm at lat −10 m to +223 cm at lat +10 m, with the gradient steepening
+continuously (~4 cm/m at far port → ~20 cm/m at far starboard).
+
+**Scaling with range** (the discriminating test): per image-x column,
+`h/range` is roughly constant in the far field while `h/range²` is not —
+e.g. image-x band +0.6…+0.9: h/range ≈ 111 / 113 / 136 mm/m at ranges
+10 / 14 / 20 m (h/range² falls 11.1 → 6.8 mm/m²). So the ramp behaves as an
+**angular elevation error, linear in range**, ≈ 0 rad at the left image edge
+rising smoothly to **≈ +0.10…0.15 rad (6–9°)** at the right image edge. A
+constant disparity bias would scale as range²; it does not.
+
+**Image geometry:** observed HFOV 106.0°, VFOV 79.3° (ZED X nominal
+110°×80°). The ramp maximum **coincides with the right image edge** and
+decays smoothly across the full image width to ~0 at the left edge
+(`fov_edges_over_height.png`). It is organized in image coordinates, not
+world coordinates.
+
+## Candidate explanations
+
+1. **Stereo rectification / calibration error.** Supported by: error
+   organized in image-x and maximal at one image edge; magnitude ∝ range
+   (angular), not range²; port half of the sky…water field near-planar while
+   the same water read through the right half of the image is lifted by up to
+   6–9°; +2.2 m of "water" standing 20 m downrange without decay or breaking
+   is not a physical surface. A related capture-side variant: one-sided
+   specular glare (09:38 sun) biasing the stereo match — also image-organized
+   and range-growing.
+2. **Real asymmetric / oblique surface** (e.g. the surf-side wake wall viewed
+   obliquely, boat turning). Supported by: the near-field transverse feature
+   (~±0.3 m about the centreline, trough at fwd ≈ 1.7–2.4 m, ridge at
+   ≈ 4.5–5.5 m) is certainly real structure, and a curved wake could place
+   older wake segments at increasing range. Against it: no downstream decay
+   out to 26 m, amplitude far beyond any non-breaking wake, and the
+   image-edge alignment.
+
+The numbers lean strongly toward (1) for the large-scale ramp — an angular,
+image-anchored, range-linear error is not a shape water can hold — while the
+near-field ±0.3 m feature remains plausibly real underneath it. Not treated
+as settled until one of the captures below confirms.
+
+## What was NOT recorded
+
+Neither the `.xyz` header (two comment lines only) nor the `.svo2` files
+carry the depth mode (NEURAL / NEURAL_PLUS / ULTRA / PERFORMANCE) or the
+confidence threshold used for the export. **These need to be noted on the
+Windows side.** Filename fields: `XZY` (axis-order tag), serial 43361566,
+`1200` (likely 1200p), export timestamp 2026-08-26 09:38:01.
+
+## Captures that would distinguish them
+
+- **A short multi-frame sequence (2–5 s) of the same scene.** Water moves
+  frame to frame; a calibration ramp is frozen. Temporal variance separates
+  them immediately.
+- **Yaw the boat/camera ~90–180° at the same spot.** A real feature stays
+  fixed in the world; a calibration ramp stays starboard-in-the-image.
+- **A known flat target** — calm marina water, or a large wall/floor at
+  5–20 m. Any ramp on a wall is calibration, full stop.
+- **Re-export the same SVO frame under a different depth mode** (the Aug 25
+  `.svo2` recordings allow this). A mode-dependent ramp implicates the depth
+  processing; record mode + confidence threshold this time.
+- Re-run the ZED factory calibration and compare before/after.
