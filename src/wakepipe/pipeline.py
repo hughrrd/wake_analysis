@@ -49,6 +49,7 @@ def run_datum(
     for fid, f in zip(ids, fits):
         row = {"frame_id": fid, **f.diagnostics()}
         row["normal"] = json.dumps(row["normal"])
+        row["forward"] = json.dumps(row["forward"])
         row["flags"] = ";".join(row["flags"])
         rows.append(row)
     df = pd.DataFrame(rows)
@@ -56,6 +57,7 @@ def run_datum(
 
     log(f"[datum] {len(df)} frames in {elapsed:.1f}s "
         f"({elapsed / max(len(df), 1) * 1000:.0f} ms/frame)")
+    log(f"[datum] fit region: {df.fit_region.mode().iat[0]}")
     log(f"[datum] residual RMS: median {df.residual_rms.median() * 1000:.1f} mm, "
         f"p95 {df.residual_rms.quantile(0.95) * 1000:.1f} mm")
     log(f"[datum] inlier fraction: median {df.inlier_fraction.median():.2f}")
@@ -171,7 +173,13 @@ def _rebuild_fit(row) -> PlaneFit:
     from .datum import _build_frame
 
     n = np.array(json.loads(row.normal), dtype=np.float64)
-    frame = _build_frame(n, float(row.camera_height), np.array([0.0, 0.0, 1.0]))
+    # The stored fitted forward vector, so the rebuild matches the original fit
+    # for any export convention. Runs from before it was stored were all
+    # +z-forward (ZED image convention), hence the fallback.
+    stored = getattr(row, "forward", None)
+    fwd_hint = (np.array(json.loads(stored), dtype=np.float64)
+                if stored is not None else np.array([0.0, 0.0, 1.0]))
+    frame = _build_frame(n, float(row.camera_height), fwd_hint)
     return PlaneFit(
         frame=frame, inlier_fraction=float(row.inlier_fraction),
         residual_rms=float(row.residual_rms),

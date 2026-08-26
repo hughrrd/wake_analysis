@@ -235,7 +235,13 @@ def build_report(
     ax = fig.add_subplot(gs[2, 1])
     ax.plot(datum.frame_id, datum.residual_rms * 1000, lw=1.1, label="residual RMS")
     ax.axhline(20, color="#b71c1c", lw=0.8, ls="--", label="2 cm expectation")
-    ax.set(xlabel="frame", ylabel="mm", title="Plane-fit residual")
+    # The datum is only as good as the water it was fit to; say which water.
+    region = (str(datum.fit_region.mode().iat[0])
+              if "fit_region" in datum.columns and datum.fit_region.any() else "")
+    title = "Plane-fit residual"
+    if region:
+        title += f"\nfit region: {region}"
+    ax.set(xlabel="frame", ylabel="mm", title=title)
     ax.grid(alpha=0.3)
     ax.legend(fontsize=7)
 

@@ -84,6 +84,80 @@ def test_quality_gate_flags_a_bad_fit(cfg, params):
     assert fit.flags
 
 
+def test_fit_region_is_recorded(cfg, params):
+    """A datum must say which water defined it, all the way to the parquet row."""
+    xyz, _, _ = synth_frame(params, flat=True)
+    fit = fit_datum(xyz.astype(np.float64), cfg)
+    assert "|lat|" in fit.fit_region and "fwd 2-12 m" in fit.fit_region
+    assert fit.diagnostics()["fit_region"] == fit.fit_region
+
+
+def test_range_max_keeps_bowed_far_field_out_of_the_fit(cfg, params, tmp_path):
+    """Stereo bowl distortion at long range must not be fit as if it were water."""
+    import yaml
+    from wakepipe.config import load_config
+
+    xyz, _, truth = synth_frame(params, flat=True)
+    xyz = xyz.astype(np.float64)
+    # Bow the far field outward along the viewing ray, like long-range stereo
+    # depth error: +2 cm/m^2 beyond 8 m slant range.
+    rng_m = np.linalg.norm(xyz, axis=1)
+    far = rng_m > 8.0
+    scale = 1.0 + 0.02 * (rng_m[far] - 8.0) ** 2 / rng_m[far]
+    xyz[far] *= scale[:, None]
+
+    over = dict(cfg.data)
+    over["datum"] = {"roi": {**cfg.section("datum", "roi"), "range_max": 8.0}}
+    p = tmp_path / "range.yaml"
+    p.write_text(yaml.safe_dump({"datum": over["datum"],
+                                 "capture": over["capture"]}))
+    fit = fit_datum(xyz, load_config(p))
+
+    assert fit.ok, fit.flags
+    assert "range<=8 m" in fit.fit_region
+    assert fit.camera_height == pytest.approx(truth["camera_height"], abs=0.02)
+    np.testing.assert_allclose(fit.frame.normal, truth["normal"], atol=5e-3)
+    # The cap genuinely removed points from the fit set.
+    plain = fit_datum(xyz, cfg)
+    assert fit.n_fit_points < plain.n_fit_points
+
+
+def test_rebuild_fit_preserves_forward_for_any_convention(cfg, params, tmp_path):
+    """Regression: _rebuild_fit hardcoded a +z forward hint, so re-running the
+    heightmap on a -z-forward capture (ZED SDK single-frame save) projected
+    every point behind the grid and produced a silently empty map."""
+    import json
+
+    import pandas as pd
+    import yaml
+
+    from wakepipe.config import load_config
+    from wakepipe.pipeline import _rebuild_fit
+
+    # Same scene, but expressed in the SDK convention: flip Y (up) and Z
+    # (camera looks down -z), which keeps the frame right-handed.
+    xyz, _, _ = synth_frame(params, flat=True)
+    xyz = xyz.astype(np.float64) * np.array([1.0, -1.0, -1.0])
+    over = {**cfg.data, "capture": {**cfg.data["capture"],
+                                    "up_axis": "y", "forward_axis": "-z"}}
+    p = tmp_path / "sdk.yaml"
+    p.write_text(yaml.safe_dump(over))
+    fit = fit_datum(xyz, load_config(p))
+    assert fit.ok, fit.flags
+
+    d = fit.diagnostics()
+    d["normal"] = json.dumps(d["normal"])
+    d["forward"] = json.dumps(d["forward"])
+    row = next(pd.DataFrame([{"frame_id": 0, **d}]).itertuples())
+    rebuilt = _rebuild_fit(row)
+
+    np.testing.assert_allclose(rebuilt.frame.forward, fit.frame.forward, atol=1e-9)
+    np.testing.assert_allclose(rebuilt.frame.lateral, fit.frame.lateral, atol=1e-9)
+    # Projections must agree: this is what the heightmap consumes.
+    np.testing.assert_allclose(rebuilt.frame.project(xyz[:100]),
+                               fit.frame.project(xyz[:100]), atol=1e-9)
+
+
 def test_tilt_deviation_flagging(cfg, params):
     fits = []
     for pitch in (25.0, 25.2, 24.8, 45.0):

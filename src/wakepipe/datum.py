@@ -58,10 +58,16 @@ class PlaneFit:
     n_fit_points: int
     ok: bool
     flags: tuple[str, ...] = ()
+    # Human-readable record of the region the plane was actually fit to, so a
+    # report can never present a datum without saying what water defined it.
+    fit_region: str = ""
 
     def diagnostics(self) -> dict:
         d = {k: v for k, v in asdict(self).items() if k != "frame"}
         d["normal"] = self.frame.normal.tolist()
+        # Persisted so the frame can be rebuilt without the capture config:
+        # the forward hint differs per export convention (+z image, -z SDK).
+        d["forward"] = self.frame.forward.tolist()
         d["flags"] = list(self.flags)
         return d
 
@@ -154,6 +160,14 @@ def roi_mask(proj: np.ndarray, roi: dict) -> np.ndarray:
     )
 
 
+def _describe_roi(roi: dict) -> str:
+    s = (f"{roi['lateral_exclude']:g}<=|lat|<={roi['lateral_max']:g} m, "
+         f"fwd {roi['forward_min']:g}-{roi['forward_max']:g} m")
+    if roi.get("range_max") is not None:
+        s += f", range<={roi['range_max']:g} m"
+    return s
+
+
 def fit_datum(xyz: np.ndarray, cfg: Config) -> PlaneFit:
     """Two-pass datum fit for one frame.
 
@@ -173,10 +187,17 @@ def fit_datum(xyz: np.ndarray, cfg: Config) -> PlaneFit:
     coarse = _build_frame(coarse_n, coarse_d, cfg.forward_vector())
 
     mask = roi_mask(coarse.project(xyz), roi)
+    # Stereo depth error grows quadratically with range and can bow the whole
+    # far field; datum.roi.range_max keeps those points out of the fit.
+    range_max = roi.get("range_max")
+    if range_max is not None:
+        mask &= np.linalg.norm(xyz, axis=1) <= float(range_max)
+    fit_region = _describe_roi(roi)
     flags: list[str] = []
     if mask.sum() < 1000:
         flags.append(f"roi_too_sparse({int(mask.sum())})")
         fit_pts = xyz
+        fit_region = f"ALL points (ROI too sparse; wanted {fit_region})"
     else:
         fit_pts = xyz[mask]
 
@@ -206,6 +227,7 @@ def fit_datum(xyz: np.ndarray, cfg: Config) -> PlaneFit:
         n_fit_points=int(len(fit_pts)),
         ok=not flags,
         flags=tuple(flags),
+        fit_region=fit_region,
     )
 
 
@@ -232,6 +254,6 @@ def flag_outlier_tilts(fits: list[PlaneFit], max_deviation_deg: float) -> list[P
             frame=f.frame, inlier_fraction=f.inlier_fraction,
             residual_rms=f.residual_rms, camera_height=f.camera_height,
             tilt_deg=f.tilt_deg, n_fit_points=f.n_fit_points,
-            ok=not flags, flags=flags,
+            ok=not flags, flags=flags, fit_region=f.fit_region,
         ))
     return out

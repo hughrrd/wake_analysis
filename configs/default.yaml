@@ -10,6 +10,10 @@ capture:
   units: mm            # source units: mm | m
   # ZED IMAGE convention: X right, Y DOWN, Z forward. Up is therefore -y.
   # Signs matter: they set which side of the datum counts as a crest.
+  # NOTE: the ZED SDK's single-frame point-cloud save (RIGHT_HANDED_Y_UP)
+  # instead has Y UP and the camera looking down -Z, and writes METRES --
+  # for that export set units: m, up_axis: y, forward_axis: -z
+  # (see configs/zed_single_frame.yaml).
   up_axis: -y
   forward_axis: z
 
@@ -38,6 +42,12 @@ datum:
     lateral_max: 12.0      # and keep only |lateral| < this
     forward_min: 2.0
     forward_max: 12.0
+    # Optional slant-range cap (m from the camera) on the fit points. Stereo
+    # depth error grows quadratically with range and can bow the whole far
+    # field into a bowl; a plane fit across that bowl calls the residual a
+    # wake. null = no cap. The region actually used is recorded per frame in
+    # datum.parquet (fit_region) and shown on the report.
+    range_max: null
   quality:
     min_inlier_fraction: 0.25
     max_residual_rms: 0.05      # m
