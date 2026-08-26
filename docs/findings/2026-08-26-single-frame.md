@@ -104,3 +104,48 @@ Windows side.** Filename fields: `XZY` (axis-order tag), serial 43361566,
   `.svo2` recordings allow this). A mode-dependent ramp implicates the depth
   processing; record mode + confidence threshold this time.
 - Re-run the ZED factory calibration and compare before/after.
+
+## Update 2026-08-26: flatten correction applied
+
+The ramp is now correctable in-pipeline: the optional `flatten` stage
+(`flatten.enabled` in `configs/zed_single_frame.yaml`) fits
+`h_err = theta(u) × range` on flat water outside the wake box
+(`|lat|>3 m or fwd>10 m, fwd 1–18 m`, Huber-robust, 302,812 points) and
+subtracts it everywhere. Corrected run:
+`data/processed/zed_single_2026-08-26_flat`,
+report `reports/zed_single_2026-08-26_flat_report.png` (flagged
+`calibration_corrected`, banner on the figure).
+
+**Fitted model** (cubic in u = azimuth/0.926 rad):
+theta(u) = 0.0314 + 0.0955·u + 0.0407·u² − 0.0077·u³ rad — ≈ −15 mrad at the
+left image edge, +160 mrad at the right, matching the characterization above.
+Correction at reference points: −4.5 cm at (lat −3 m, fwd 5 m), +65.4 cm at
+(lat +3 m, fwd 5 m), +37.7 cm at (lat 0, fwd 10 m); −7…+83 cm across the wake
+box. Flat-water residual RMS 844 mm → 96 mm.
+
+**Validation.** Far-field band medians (fwd 8–18 m), before → after (cm):
+lat −8: −17.0 → −0.5 · −6: −8.4 → −0.5 · −4: +4.9 → −0.5 · −2: +23.4 → +3.5 ·
+0: +50.1 → +4.5 · +2: +70.2 → −2.4 · +4: +100.6 → **−10.7** · +6: +148.4 →
++0.7 · +8: +186.3 → −0.8. Eight of nine bands are within ±5 cm; the lat +4
+band carries residual structure (−16 cm at fwd 8–12 rising to +12 cm at
+16–18) that a range-linear model cannot express — either residual calibration
+curvature or real water; left uncorrected by design.
+
+**Leakage check.** Refitting theta with a doubled exclusion
+(`|lat|>6 m or fwd>12 m`) changes the correction inside the wake box by
+median +0.1 cm (p5/p95 −0.4/+0.7, max 1.3 cm), and the applied correction is
+smooth and strictly monotone across the box (−4.5 → +58.9 cm at fwd 3–7 m)
+with no structure around the crest. The wake is not leaking into the fit.
+
+**Corrected metrics.** Still `has_wave = False`, `confidence = none`, flags
+`incoherent_crest_line(step=0.20m)`, `calibration_corrected`. All 33/33
+sections detect a crest — heights 0.28–0.88 m peaking at lat −0.5 m,
+steepness 0.22–0.68, trough at fwd ≈ 1.7 m, crest at 4.2–6.9 m — and the
+crest line is a smooth V/horseshoe whose step signs are side-consistent
+(negative down the whole port flank, positive up the starboard). The 0.20 m
+step is genuine crest-line **curvature**, not noise and not primarily ramp
+residual; the 0.15 m coherence gate was calibrated on a nearly straight
+synthetic crest and rejects this strongly curved near-field one. The gate was
+deliberately left untouched. A multi-frame capture (temporal coherence) or an
+explicit decision to admit high-curvature crest lines would be needed before
+certifying these numbers as a wave.

@@ -116,6 +116,7 @@ The same pipeline, one stage per command (with the venv activated, as above):
 wakepipe inspect   data/raw/capture.xyz
 wakepipe convert   data/raw/capture.xyz --out data/processed/run01 -c configs/mine.yaml
 wakepipe datum     data/processed/run01 -c configs/mine.yaml
+wakepipe flatten   data/processed/run01 -c configs/mine.yaml   # no-op unless flatten.enabled
 wakepipe heightmap data/processed/run01 -c configs/mine.yaml
 wakepipe metrics   data/processed/run01 -c configs/mine.yaml
 wakepipe report    data/processed/run01 -c configs/mine.yaml
@@ -150,7 +151,7 @@ wakepipe report data/processed/synth_wake -c configs/synthetic.yaml
 | 5 — Visualisation & report | done |
 | GUI (Streamlit) | done |
 
-All stages are validated by a synthetic-wake test suite (139 tests, ~26 s, no
+All stages are validated by a synthetic-wake test suite (144 tests, ~26 s, no
 large file needed) and have been run end-to-end on a synthetic wake, the real
 calm-water capture, and a single-frame ZED SDK export.
 
@@ -166,6 +167,7 @@ src/wakepipe/
   xyz_reader.py      streaming CSV/.xyz ingest, schema sniffing, optional RGB
   store.py           per-frame store, manifest, voxel downsampling
   datum.py           Task 2 — RANSAC water plane, boat frame, diagnostics
+  flatten.py         optional calibration correction (per-image-column ramp)
   raster.py          Task 3 — heightmap, temporal mean/variance, inpainting
   metrics.py         Task 4 — crest, steepness, crest line, pocket, cleanliness
   report.py          Task 5 — single-page run report
@@ -234,6 +236,25 @@ into a bowl; `datum.roi.range_max` caps the slant range of the fit points so a
 plane is never fit across that bowl. Every frame's row records the region the
 plane was actually fit to (`fit_region`), and the report displays it — a datum
 is never presented without saying which water defined it.
+
+### 2b. Flatten (optional calibration correction)
+
+Off by default (`flatten.enabled`). Fits the stereo signature found on the
+2026-08-26 single-frame capture — a per-image-column elevation-angle error,
+`h_err = theta(u) × range`, with `theta(u)` a low-order polynomial in the
+image azimuth — on water that should be flat (outside a configurable wake
+box, inside a forward band, Huber-robust so the wake and dropouts cannot pull
+the fit), then subtracts it from every point, wake included.
+
+Use it only when a capture shows that signature: flat water on one side of the
+image, a smooth range-proportional lift toward the other image edge (see
+`docs/findings/2026-08-26-single-frame.md`). **The output is a corrected
+estimate, not a raw measurement**: every downstream artefact carries a
+`calibration_corrected` flag, the report banners it, and flatten.json records
+the fitted `theta(u)`, the fit region, and the flat-water residual RMS before
+and after. The proper fix remains recalibrating the camera; this stage exists
+so an already-taken capture is not a dead end. It deliberately does not model
+the far-range bowl beyond `flatten.fit_region.fwd_max` (default 18 m).
 
 ### 3. Heightmap
 
@@ -341,7 +362,7 @@ raises a clear error unless `capture.fps` is set.
 .venv/bin/python -m pytest -q
 ```
 
-139 tests, ~26 s, no large file required. `wakepipe.synth_wake` generates
+144 tests, ~26 s, no large file required. `wakepipe.synth_wake` generates
 parameterised wake surfaces — crest height, wavelength, face steepness,
 crest-line curvature, width, pocket/whitewash with synthetic RGB — in the same
 camera convention as the real export, with range-dependent stereo noise and

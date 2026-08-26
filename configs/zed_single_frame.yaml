@@ -31,6 +31,13 @@ datum:
     forward_max: 5.0
     range_max: 8.0     # keep long-range bowl points out of the fit entirely
 
+# The starboard ramp characterized in docs/findings/2026-08-26-single-frame.md
+# behaves as a per-image-column elevation-angle error (~0 at the left image
+# edge, ~0.1-0.15 rad at the right, linear in range). Correct it so wake
+# metrics are possible at all; every output is flagged calibration_corrected.
+flatten:
+  enabled: true
+
 raster:
   cell_size: 0.05
   # Forward extends past the fit region so the report shows the bowl honestly.
