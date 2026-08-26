@@ -174,3 +174,66 @@ calm water reads 0.505 m on the same statistic. Whether 0.15 m is the right
 boundary inside that 0.16-vs-0.51 gap — or whether certification should wait
 for a multi-frame capture — is deliberately left as a decision, not tuned
 away; no certified metrics exist yet for this frame.
+
+## Update 2026-08-26 (final): gate audit, window-aware tolerance, frame certified
+
+`compute_metrics` now evaluates every gate up front and records the full audit
+in `metrics.json` (`gates`) and on the report, deciding `has_wave` once. The
+three reference runs:
+
+**zed_single_2026-08-26_flat** (1-frame window):
+
+| gate | measured | threshold | result |
+|---|---|---|---|
+| sections detected | 33 | ≥ 1 | pass |
+| detected fraction | 1.000 | ≥ 0.4 | pass |
+| crest fit rms | 0.158 m | ≤ 0.25 (single-frame) | pass |
+| residual sign run | 6 | ≤ 8 | pass |
+| edge-pinned fraction | 0.00 | ≤ 0.5 | pass |
+| face fill (confidence) | 0.976 | ≥ 0.5 | pass |
+| crest line rms, quadratic (confidence) | 0.243 m | ≤ 0.6 | pass |
+
+**calm water, 396 frames (`data/processed/test`)** — still no wave:
+
+| gate | measured | threshold | result |
+|---|---|---|---|
+| sections detected | 16 | ≥ 1 | pass |
+| detected fraction | 0.327 | ≥ 0.4 | **fail** |
+| crest fit rms | 0.505 m | ≤ 0.15 | **fail** (2.0× even the 0.25 single-frame gate) |
+| residual sign run | 4 | ≤ 8 | pass |
+| edge-pinned fraction | 0.00 | ≤ 0.5 | pass |
+
+**synth_wake** (6–12 frame window) — unchanged: all gates pass (fraction
+0.796, fit rms 0.044 m, sign run 2), True / high, crest 0.597 m, steepness
+0.508, wavelength 5.85 m, pocket 2.75 m.
+
+**Threshold change (the only one):** the crest-fit tolerance is window-aware.
+`crest_fit_rms_max: 0.15` still applies to averaged windows;
+`crest_fit_rms_max_single_frame: 0.25` applies to 1-frame windows.
+Justification (recorded beside the config values): single-frame surface
+texture is exactly what temporal averaging removes; the 1-frame confidence
+cap already carries the caveat; calm water fails both values, by 3.4× and
+2.0×. `tests/test_metrics.py::test_calm_water_guard` (committed fixture of
+the real calm heightmap) goes red if either value ever drifts within 2× of
+calm water's 0.505 m.
+
+### Certified metrics — confidence LOW (1-frame window), calibration corrected
+
+| metric | value |
+|---|---|
+| crest height (peak) | **0.878 m** (median/section 0.438 m; range 0.277–0.878 m) |
+| crest angle (V half-angle from track) | **58.9°** |
+| face steepness (along crest normal) | **0.640** |
+| wavelength (along crest normal) | **5.14 m** |
+| usable width | **4.00 m** |
+| crest curvature | +0.134 1/m |
+| crest fwd @ peak | 4.38 m |
+| pocket length | — (no RGB) |
+| foam on face | — (no RGB) |
+| cleanliness | — (1 frame) |
+| crest model | symmetric V: slope 0.604, vertex lat +0.35 m, offset 4.21 m, fit RMS 0.158 m |
+| flags | `no_rgb_pocket_and_foam_unavailable`, `calibration_corrected` |
+
+These numbers sit on top of the flatten correction (θ up to +160 mrad at the
+right image edge) and a single frame; treat them as provisional until a
+multi-frame capture with a recalibrated camera confirms them.

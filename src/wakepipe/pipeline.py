@@ -308,6 +308,12 @@ def run_metrics(root: str | Path, cfg: Config, *, log=print):
     cap = f" (capped: {summary.confidence_cap})" if summary.confidence_cap else ""
     log(f"[metrics] wave detected: {summary.has_wave} "
         f"(confidence {summary.confidence}{cap})")
+    if summary.gates:
+        log("[metrics] gates:")
+        for g in summary.gates:
+            log(f"          {'PASS' if g['passed'] else 'FAIL'}  "
+                f"{g['gate']:<26} {g['value']:8.3f} {g['op']} "
+                f"{g['threshold']:<6g} [{g['affects']}]  {g['config_key']}")
     if summary.flags:
         log(f"[metrics] flags: {', '.join(summary.flags)}")
     log(f"[metrics] sections detected: {summary.n_detected}/{summary.n_sections}")

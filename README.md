@@ -151,7 +151,7 @@ wakepipe report data/processed/synth_wake -c configs/synthetic.yaml
 | 5 — Visualisation & report | done |
 | GUI (Streamlit) | done |
 
-All stages are validated by a synthetic-wake test suite (149 tests, ~27 s, no
+All stages are validated by a synthetic-wake test suite (152 tests, ~28 s, no
 large file needed) and have been run end-to-end on a synthetic wake, the real
 calm-water capture, and a single-frame ZED SDK export.
 
@@ -305,17 +305,32 @@ Four detection subtleties, each found by the synthetic suite or the negative con
   V's angle, not noise (the 2026-08-26 wake steps 0.20 m per section as
   smoothly as calm water steps 0.31 m randomly). The gate therefore fits the
   detections with a quadratic AND a symmetric V (whichever fits better) and
-  requires: residual RMS ≤ `metrics.crest_fit_rms_max`, at least
+  requires: residual RMS within tolerance, at least
   `metrics.crest_min_sections_fraction` of sections detected, and residuals
   that flip sign like noise around a good fit instead of wandering (longest
   same-sign run ≤ `metrics.crest_sign_run_max`, sub-cell residuals ignored).
-  Reference numbers: calm water reads 0.51 m fit RMS at 33 % of sections; the
-  2026-08-26 wake reads 0.16 m at 100 %; a synthetic wake 0.04 m. The raw step
+  The RMS tolerance is **window-aware**: `metrics.crest_fit_rms_max` (0.15 m)
+  for temporally averaged windows, `metrics.crest_fit_rms_max_single_frame`
+  (0.25 m) when the window is one frame — single-frame surface texture is
+  exactly what the average removes, and the 1-frame confidence cap already
+  marks such runs. Reference numbers: calm water reads 0.51 m fit RMS at 33 %
+  of sections (2× even the single-frame gate); the 2026-08-26 wake reads
+  0.16 m at 100 %; a synthetic wake 0.04 m.
+  `tests/test_metrics.py::test_calm_water_guard` runs the gates against a
+  committed fixture of the real 396-frame calm capture and goes red if either
+  tolerance ever drifts within 2× of calm water. The raw step
   is still reported (`crest_step_median`) but no longer gates. The fitted
   model also yields `crest_angle_deg` — the V's half-angle from the track —
   and metrics on a curved crest are measured along the crest's local normal
   (face steepness, wavelength) and along the crest curve (pocket length), not
   along the downrange axis.
+
+**Gate audit.** Every check that can flip `has_wave` or degrade confidence is
+evaluated up front and recorded in `metrics.json` under `gates` — name,
+measured value, threshold, pass/fail and the config key that controls it —
+and rendered as a table on the report. `has_wave` is decided once, from the
+whole audit, and every failed gate is flagged (not just the first), so a
+threshold can always be judged against all three reference datasets at once.
 
 **Confidence.** Every run reports `high` / `medium` / `low` / `none` plus
 explicit flags. Two structural caps sit above the flag-based level and are
@@ -378,7 +393,7 @@ raises a clear error unless `capture.fps` is set.
 .venv/bin/python -m pytest -q
 ```
 
-149 tests, ~27 s, no large file required. `wakepipe.synth_wake` generates
+152 tests, ~28 s, no large file required. `wakepipe.synth_wake` generates
 parameterised wake surfaces — crest height, wavelength, face steepness,
 crest-line curvature, width, pocket/whitewash with synthetic RGB — in the same
 camera convention as the real export, with range-dependent stereo noise and

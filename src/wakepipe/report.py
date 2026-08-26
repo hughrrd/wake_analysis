@@ -82,11 +82,13 @@ def build_report(
     detected = table[table["detected"]] if len(table) else table
     lim = _sym_limit(hm.z)
 
-    n_rows = 4 if flat_model is not None else 3
-    ratios = [1.5, 1.0, 0.95] + ([0.75] if flat_model is not None else [])
-    fig = plt.figure(figsize=(17.5, 13.5 + (3.4 if flat_model is not None else 0)))
+    # Rows: main three, then the gate-audit table, then (optionally) flatten.
+    n_rows = 5 if flat_model is not None else 4
+    ratios = [1.5, 1.0, 0.95, 0.40] + ([0.75] if flat_model is not None else [])
+    fig = plt.figure(figsize=(17.5, 15.3 + (3.4 if flat_model is not None else 0)))
     gs = GridSpec(n_rows, 3, figure=fig, height_ratios=ratios,
                   hspace=0.42, wspace=0.30)
+    flat_row = 4
 
     # ---- 1. mean heightmap with crest line ----------------------------
     ax = fig.add_subplot(gs[0, :2])
@@ -290,12 +292,37 @@ def build_report(
     ax.set(xlabel="frame", title="Datum quality")
     ax.grid(alpha=0.3)
 
+    # ---- 8b. gate audit table ------------------------------------------
+    ax = fig.add_subplot(gs[3, :])
+    ax.axis("off")
+    ax.text(0.0, 1.0, "GATES — every check that can flip has_wave or degrade "
+            "confidence", fontsize=10, weight="bold", va="top")
+    cols = [(0.00, "result"), (0.06, "gate"), (0.30, "measured"),
+            (0.40, "threshold"), (0.52, "affects"), (0.62, "config key")]
+    y = 0.80
+    for x, label in cols:
+        ax.text(x, y, label, fontsize=8, va="top", weight="bold",
+                color="#555555")
+    y -= 0.14
+    for g in summary.gates:
+        colour = "#1b5e20" if g["passed"] else "#b71c1c"
+        vals = [("PASS" if g["passed"] else "FAIL"), g["gate"],
+                (f"{g['value']:.3f}" if np.isfinite(g["value"]) else _ABSENT),
+                f"{g['op']} {g['threshold']:g}", g["affects"], g["config_key"]]
+        for (x, _), v in zip(cols, vals):
+            ax.text(x, y, str(v), fontsize=8, va="top",
+                    color=colour if v in ("PASS", "FAIL") else "k",
+                    weight="bold" if v == "FAIL" else "normal")
+        y -= 0.13
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+
     # ---- 9. flatten calibration panels (only when the stage ran) -------
     if flat_model is not None:
         d = flat_model.diagnostics
         us = flat_model.u_scale
 
-        ax = fig.add_subplot(gs[3, 0])
+        ax = fig.add_subplot(gs[flat_row, 0])
         u = np.linspace(-us, us, 200)
         ax.plot(np.degrees(u), flat_model.theta(u) * 1000, lw=1.8,
                 color="#b71c1c")
@@ -309,7 +336,7 @@ def build_report(
         ax2.set_ylabel("correction at 10 m range (cm)")
         ax.grid(alpha=0.3)
 
-        ax = fig.add_subplot(gs[3, 1])
+        ax = fig.add_subplot(gs[flat_row, 1])
         pre, post = d.get("band_medians_pre", {}), d.get("band_medians_post", {})
         lats = sorted(int(k) for k in pre)
         pv = [pre[f"{c:+d}"] for c in lats]
@@ -325,7 +352,7 @@ def build_report(
         ax.legend(fontsize=8)
         ax.grid(alpha=0.3)
 
-        ax = fig.add_subplot(gs[3, 2])
+        ax = fig.add_subplot(gs[flat_row, 2])
         ax.axis("off")
         box = d.get("correction_in_wake_box", {})
         ca = d.get("correction_at", {})
