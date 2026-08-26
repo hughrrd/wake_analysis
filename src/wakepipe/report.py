@@ -68,13 +68,13 @@ def build_report(
     cfg = cfg or load_config()
     stack = load_heightmap(root)
     hm = stack.mean
-    summary, table = compute_metrics(hm, cfg, variance=stack.variance,
-                                     foam=stack.foam)
     # The stored heightmap already contains the flatten correction; the report
     # must say so everywhere a height could be read as a raw measurement.
     flat_model = FlattenModel.load(root) if flatten_enabled(cfg) else None
-    if flat_model is not None:
-        summary.flags.append("calibration_corrected")
+    summary, table = compute_metrics(hm, cfg, variance=stack.variance,
+                                     foam=stack.foam,
+                                     window_frames=int(stack.window),
+                                     calibration_corrected=flat_model is not None)
     datum = pd.read_parquet(root / "datum.parquet")
     with open(root / "manifest.json") as fh:
         meta = json.load(fh)
@@ -122,16 +122,24 @@ def build_report(
     # ---- 2. metric table ----------------------------------------------
     ax = fig.add_subplot(gs[0, 2])
     ax.axis("off")
-    conf_colour = {"high": "#1b5e20", "low": "#e65100", "none": "#b71c1c"}
+    conf_colour = {"high": "#1b5e20", "medium": "#9e9d24", "low": "#e65100",
+                   "none": "#b71c1c"}
+    conf_text = summary.confidence + (
+        f" (cap: {summary.confidence_cap})" if summary.confidence_cap else "")
+    fit_text = (f"{summary.crest_fit_kind} "
+                f"rms {_fmt(summary.crest_fit_rms, 'm', 2)}"
+                if summary.crest_fit_kind else _ABSENT)
     rows = [
         ("wave detected", "yes" if summary.has_wave else "NO"),
-        ("confidence", summary.confidence),
+        ("confidence", conf_text),
         ("crest height", _fmt(summary.crest_height, " m")),
         ("  median / section", _fmt(summary.crest_height_median, " m")),
         ("face steepness", _fmt(summary.face_steepness, "", 3)),
         ("wavelength", _fmt(summary.wavelength, " m", 2)),
         ("usable width", _fmt(summary.usable_width, " m", 2)),
         ("crest curvature", _fmt(summary.crest_curvature, " 1/m", 4)),
+        ("crest angle", _fmt(summary.crest_angle_deg, " deg", 1)),
+        ("crest model", fit_text),
         ("crest fwd @ peak", _fmt(summary.crest_forward_at_peak, " m", 2)),
         ("pocket length", _fmt(summary.pocket_length, " m", 2)),
         ("foam on face", _fmt(summary.foam_fraction_on_face, "", 3)),
@@ -150,13 +158,22 @@ def build_report(
         colour = "k"
         weight = "normal"
         if key == "confidence":
-            colour, weight = conf_colour.get(val, "k"), "bold"
+            colour = conf_colour.get(summary.confidence, "k")
+            weight = "bold"
         if key == "wave detected" and val == "NO":
             colour, weight = conf_colour["none"], "bold"
         ax.text(0.0, y, key, fontsize=9, va="top")
         ax.text(1.0, y, val, fontsize=9, va="top", ha="right",
                 color=colour, weight=weight)
         y -= 0.052
+        if key == "confidence":
+            # The structural caps, stated where the value is read.
+            ax.text(0.03, y, "1-frame window caps at low;", fontsize=6.5,
+                    va="top", color="#555555", style="italic")
+            y -= 0.032
+            ax.text(0.03, y, "calibration-corrected caps at medium",
+                    fontsize=6.5, va="top", color="#555555", style="italic")
+            y -= 0.038
     y -= 0.02
     ax.text(0.0, y, "FLAGS", fontsize=10, weight="bold", va="top")
     y -= 0.05
@@ -190,16 +207,26 @@ def build_report(
         ax2 = ax.twinx()
         ax2.plot(detected["lateral"], detected["crest_forward"], lw=1.4,
                  color="#6a1b9a", ls="--", label="crest position")
-        if np.isfinite(summary.crest_curvature):
-            fit = np.polyfit(detected["lateral"], detected["crest_forward"], 2)
-            xs = np.linspace(detected["lateral"].min(), detected["lateral"].max(), 100)
-            ax2.plot(xs, np.polyval(fit, xs), lw=1.0, color="#6a1b9a", alpha=0.45)
+        if summary.crest_fit_kind:
+            xs = np.linspace(detected["lateral"].min(),
+                             detected["lateral"].max(), 100)
+            if summary.crest_fit_kind == "v":
+                slope, lat0, off = summary.crest_fit_params
+                model = off + slope * np.abs(xs - lat0)
+            else:
+                model = np.polyval(summary.crest_fit_params, xs)
+            ax2.plot(xs, model, lw=1.0, color="#6a1b9a", alpha=0.45,
+                     label=f"{summary.crest_fit_kind} fit")
         ax2.set_ylabel("crest downrange (m)", color="#6a1b9a")
-        ax.set_title(f"Crest line  (curvature {summary.crest_curvature:+.4f} 1/m)")
+        ax.set_title(
+            f"Crest line  ({summary.crest_fit_kind} fit, "
+            f"rms {summary.crest_fit_rms:.2f} m, "
+            f"angle {summary.crest_angle_deg:.0f} deg)")
     else:
         msg = ("no coherent crest line\n"
                f"({summary.n_detected}/{summary.n_sections} sections detected, "
-               f"step {summary.crest_line_step:.2f} m)"
+               f"fit rms {summary.crest_fit_rms:.2f} m, "
+               f"step median {summary.crest_step_median:.2f} m)"
                if summary.n_detected else "no crest detected")
         ax.text(0.5, 0.5, msg, ha="center", va="center", fontsize=11,
                 color="#b71c1c", transform=ax.transAxes)

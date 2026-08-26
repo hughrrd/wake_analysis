@@ -296,23 +296,29 @@ def run_metrics(root: str | Path, cfg: Config, *, log=print):
     stack = load_heightmap(root)
     summary, table = compute_metrics(
         stack.mean, cfg, variance=stack.variance, foam=stack.foam,
+        window_frames=int(stack.window),
+        calibration_corrected=flatten_enabled(cfg),
     )
-    # Heights in this run include a fitted calibration correction; no reader
-    # of metrics.json may mistake them for a raw measurement.
-    if flatten_enabled(cfg):
-        summary.flags.append("calibration_corrected")
     table.to_csv(root / "metrics.csv", index=False)
     payload = summary.to_dict()
     payload["run"] = root.name
     with open(root / "metrics.json", "w") as fh:
         json.dump(payload, fh, indent=2, default=float)
 
+    cap = f" (capped: {summary.confidence_cap})" if summary.confidence_cap else ""
     log(f"[metrics] wave detected: {summary.has_wave} "
-        f"(confidence {summary.confidence})")
+        f"(confidence {summary.confidence}{cap})")
     if summary.flags:
         log(f"[metrics] flags: {', '.join(summary.flags)}")
     log(f"[metrics] sections detected: {summary.n_detected}/{summary.n_sections}")
+    if summary.crest_fit_kind:
+        log(f"[metrics] crest model: {summary.crest_fit_kind} "
+            f"(fit rms {summary.crest_fit_rms:.3f} m, "
+            f"sign run {summary.crest_sign_run}, "
+            f"step median {summary.crest_step_median:.2f} m)")
     if summary.has_wave:
+        log(f"[metrics] crest angle    {summary.crest_angle_deg:.1f} deg "
+            f"(half-angle of the V from the track)")
         log(f"[metrics] crest height   {summary.crest_height:.3f} m "
             f"(median {summary.crest_height_median:.3f})")
         log(f"[metrics] face steepness {summary.face_steepness:.3f}")
