@@ -217,6 +217,91 @@ def test_confidence_caps(wake_cfg):
     assert s3.confidence_cap == "1-frame window"
 
 
+def _v_crest_heightmap(wake_cfg, jitter_std, seed=17):
+    """A V-shaped wake surface whose crest positions carry known jitter."""
+    from wakepipe.raster import Heightmap, grid_edges
+
+    rng = np.random.default_rng(seed)
+    lat_edges, fwd_edges, cell = grid_edges(wake_cfg)
+    lat_c = 0.5 * (lat_edges[:-1] + lat_edges[1:])
+    fwd_c = 0.5 * (fwd_edges[:-1] + fwd_edges[1:])
+    # One jitter value per 25 cm section so the fit sees section-level noise.
+    sec = np.floor(lat_c / 0.25).astype(int)
+    jit = {s: rng.normal(0, jitter_std) for s in np.unique(sec)}
+    z = np.empty((len(fwd_c), len(lat_c)), np.float32)
+    for j, la in enumerate(lat_c):
+        c = 6.0 + 0.6 * abs(la) + jit[sec[j]]
+        z[:, j] = (0.5 * np.exp(-((fwd_c - c) / 0.9) ** 2)
+                   - 0.25 * np.exp(-((fwd_c - (c - 2.0)) / 0.9) ** 2))
+    return Heightmap(z, np.ones_like(z, np.int32), lat_edges, fwd_edges, cell)
+
+
+def test_single_frame_window_uses_looser_crest_tolerance(wake_cfg):
+    """A crest-line texture between the two tolerances passes only under the
+    1-frame rule: single-frame texture is what temporal averaging removes."""
+    hm = _v_crest_heightmap(wake_cfg, jitter_std=0.30)
+
+    one, _ = compute_metrics(hm, wake_cfg, window_frames=1)
+    # Sanity: the scene must actually sit between the two tolerances,
+    # otherwise this test is not exercising the window-aware switch.
+    assert 0.15 < one.crest_fit_rms < 0.25, one.crest_fit_rms
+    assert one.has_wave
+    assert one.confidence == "low" and one.confidence_cap == "1-frame window"
+    rms_gate = next(g for g in one.gates if "crest fit rms" in g["gate"])
+    assert "single_frame" in rms_gate["config_key"]
+    assert "1-frame window" in rms_gate["config_key"]
+
+    avg, _ = compute_metrics(hm, wake_cfg, window_frames=4)
+    assert not avg.has_wave
+    assert any("incoherent_crest_line" in f for f in avg.flags)
+    rms_gate = next(g for g in avg.gates if "crest fit rms" in g["gate"])
+    assert rms_gate["config_key"] == "metrics.crest_fit_rms_max"
+    assert not rms_gate["passed"]
+
+
+def test_calm_water_guard(wake_cfg):
+    """GUARD: the real 396-frame calm-water capture must never read as a wave.
+
+    Fixture: data/processed/test's mean heightmap (float16). If any gate is
+    ever loosened past calm water -- under either crest-fit tolerance -- this
+    test goes red. Do not weaken it to make a threshold change pass.
+    """
+    from pathlib import Path
+
+    from wakepipe.raster import Heightmap
+
+    path = Path(__file__).parent / "fixtures" / "calm_heightmap.npz"
+    with np.load(path) as z:
+        hm = Heightmap(z["z"].astype(np.float32),
+                       np.ones_like(z["z"], np.int32),
+                       z["lat_edges"].astype(np.float64),
+                       z["fwd_edges"].astype(np.float64),
+                       float(z["cell_size"]))
+
+    for window in (1, 396):
+        summary, _ = compute_metrics(hm, wake_cfg, window_frames=window)
+        assert summary.has_wave is False, f"calm water passed at window={window}"
+        assert summary.confidence == "none"
+        # The fit-RMS gate must fail with at least 2x margin, so a threshold
+        # drifting toward calm water trips this before it flips has_wave.
+        rms_gate = next(g for g in summary.gates if "crest fit rms" in g["gate"])
+        assert rms_gate["value"] >= 2.0 * rms_gate["threshold"], (
+            f"crest-fit tolerance {rms_gate['threshold']} is within 2x of "
+            f"calm water's {rms_gate['value']:.3f} at window={window}")
+
+
+def test_gate_audit_is_complete(wake_cfg):
+    """Every gate appears in the audit with its controlling config key."""
+    summary, _, _ = build(WakeParams(seed=61), wake_cfg)
+    names = {g["gate"] for g in summary.gates}
+    assert {"sections detected", "detected fraction", "crest fit rms (m)",
+            "residual sign run", "edge-pinned fraction", "face fill",
+            "crest line rms, quadratic (m)"} <= names
+    assert all(g["config_key"].startswith("metrics.") for g in summary.gates)
+    has_wave_gates = [g for g in summary.gates if g["affects"] == "has_wave"]
+    assert summary.has_wave == all(g["passed"] for g in has_wave_gates)
+
+
 def test_monotone_rise_to_window_edge_is_not_a_wave(wake_cfg):
     """A surface still rising when face_region ends (the long-range stereo
     bowl of the single-frame ZED capture) must not report the window edge as a

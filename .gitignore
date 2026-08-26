@@ -41,3 +41,6 @@ env/
 # Smoke-test scratch (scripts, logs, venv backup)
 _smoke/
 _smoke_to_delete/
+
+# Committed test fixtures are exempt from the data ignore rules.
+!tests/fixtures/*.npz

@@ -117,9 +117,21 @@ metrics:
   # (longest same-sign run <= crest_sign_run_max). Reference numbers: the real
   # calm-water capture reads 0.51 m fit RMS at 33% of sections; the 2026-08-26
   # wake reads 0.16 m at 100%.
-  crest_fit_rms_max: 0.15    # m, residual RMS to the fitted crest model
-  crest_min_sections_fraction: 0.4
-  crest_sign_run_max: 8
+  # Measured reference values for the fit-RMS statistic (2026-08-26):
+  #   real wake, 1 frame (zed_single_2026-08-26_flat)  0.158 m
+  #   real calm water, 396 frames (data/processed/test) 0.505 m
+  #   synthetic wake, 6-12 frame window                 0.044 m
+  # The strict tolerance applies to temporally averaged windows. A single
+  # frame carries surface texture that the temporal average would remove, so
+  # a 1-frame window gets the looser tolerance -- justified because calm
+  # water fails BOTH values (0.505 m is 2x the single-frame gate), and the
+  # 1-frame confidence cap already marks such runs as low-confidence.
+  # tests/test_metrics.py::test_calm_water_guard goes red if either value is
+  # ever loosened past calm water.
+  crest_fit_rms_max: 0.15               # m, windows of 2+ frames
+  crest_fit_rms_max_single_frame: 0.25  # m, 1-frame windows only
+  crest_min_sections_fraction: 0.4      # zed 100%, calm 33%
+  crest_sign_run_max: 8                 # zed 6, calm 4 (calm fails on RMS)
   # A crest on the far edge of face_region means the surface was still rising
   # when the search window ended -- the real maximum is outside the window, or
   # the rise is monotone stereo distortion, and either way it is not a

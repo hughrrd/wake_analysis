@@ -73,6 +73,9 @@ class RunMetrics:
     n_detected: int = 0
     face_fill_fraction: float = np.nan
     confidence_cap: str = ""              # which rule capped the confidence
+    # Audit of every gate that can flip has_wave or degrade confidence:
+    # {gate, value, op, threshold, passed, config_key, affects}.
+    gates: list = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -629,35 +632,100 @@ def compute_metrics(
         if sections else np.nan
 
     flags: list[str] = []
-    if not detected:
+
+    # ---- gate audit ----------------------------------------------------
+    # Every check that can flip has_wave (or degrade confidence) is evaluated
+    # up front and recorded -- name, measured value, threshold, pass/fail and
+    # the config key that controls it -- then has_wave is decided ONCE. This
+    # is deliberate structure: a stack of early returns hides the state of
+    # every gate behind the first one that fires, which is how thresholds get
+    # tuned one blocker at a time instead of against the whole picture.
+    gates: list[dict] = []
+
+    def gate(name: str, value: float, op: str, threshold: float,
+             config_key: str, affects: str) -> bool:
+        ok = bool(np.isfinite(value)
+                  and (value <= threshold if op == "<=" else value >= threshold))
+        gates.append({
+            "gate": name, "value": (float(value) if np.isfinite(value)
+                                    else float("nan")),
+            "op": op, "threshold": float(threshold), "passed": ok,
+            "config_key": config_key, "affects": affects,
+        })
+        return ok
+
+    spacing = float(m["section_spacing"])
+    step = _crest_line_step(detected, spacing) if detected else np.nan
+    crest_fit = _fit_crest_model(
+        np.array([s.lateral for s in detected]),
+        np.array([s.crest_forward for s in detected]),
+        sign_floor=float(hm.cell_size),
+    ) if detected else None
+
+    # The crest-fit tolerance is window-aware: single-frame surface texture is
+    # exactly what the temporal average removes, so one frame gets a looser
+    # tolerance. The 1-frame confidence cap already carries the caveat.
+    single_frame = window_frames == 1
+    rms_key = ("crest_fit_rms_max_single_frame" if single_frame
+               else "crest_fit_rms_max")
+    detect_ratio = len(detected) / max(len(sections), 1)
+    cell = float(fwd[1] - fwd[0]) if len(fwd) > 1 else 0.0
+    pinned = float(np.mean([
+        s.crest_forward >= fwd[-1] - cell - 1e-9
+        or s.crest_forward <= fwd[0] + cell + 1e-9
+        for s in detected
+    ])) if detected else np.nan
+    line_rms_q = _fit_crest_line(
+        np.array([s.lateral for s in detected]),
+        np.array([s.crest_forward for s in detected]))[2] if detected else np.nan
+
+    ok_any = gate("sections detected", float(len(detected)), ">=", 1.0,
+                  "metrics.min_prominence (per section)", "has_wave")
+    ok_frac = gate("detected fraction", detect_ratio, ">=",
+                   float(m["crest_min_sections_fraction"]),
+                   "metrics.crest_min_sections_fraction", "has_wave")
+    ok_rms = gate("crest fit rms (m)",
+                  crest_fit.rms if crest_fit else np.nan, "<=",
+                  float(m[rms_key]),
+                  f"metrics.{rms_key}"
+                  + (" [1-frame window]" if single_frame else ""),
+                  "has_wave")
+    ok_run = gate("residual sign run",
+                  float(crest_fit.sign_run) if crest_fit else np.nan, "<=",
+                  float(m["crest_sign_run_max"]),
+                  "metrics.crest_sign_run_max", "has_wave")
+    ok_edge = gate("edge-pinned fraction", pinned, "<=",
+                   float(m["max_edge_pinned_fraction"]),
+                   "metrics.max_edge_pinned_fraction", "has_wave")
+    gate("face fill", face_fill, ">=", float(m["min_valid_fraction"]),
+         "metrics.min_valid_fraction", "confidence")
+    gate("crest line rms, quadratic (m)", line_rms_q, "<=",
+         float(m["max_crest_line_rms"]),
+         "metrics.max_crest_line_rms", "confidence")
+
+    if not ok_any:
         flags.append("no_wave_detected")
         return RunMetrics(
             has_wave=False, confidence="none", n_sections=len(sections),
             n_detected=0, face_fill_fraction=face_fill,
             cleanliness_std=_cleanliness(hm, variance, cfg, sections),
-            flags=flags,
+            gates=gates, flags=flags,
         ), table
 
-    # A coherent crest line is what distinguishes a wave from noise that
-    # happened to clear the prominence threshold. A real crest is a
-    # V/horseshoe, so its raw downrange step between sections is the V's
-    # angle, not noise -- the discriminator is SMOOTHNESS: the detections must
-    # (a) track a low-order model (quadratic or symmetric V, whichever fits
-    # better) within crest_fit_rms_max, (b) cover enough sections, and (c)
-    # leave residuals that flip sign like noise around a good fit rather than
-    # wandering (sign-run test). The old step statistic is kept as
-    # crest_step_median but no longer gates. Checked before any metric is
-    # reported, so calm water cannot produce a plausible-looking wave.
-    spacing = float(m["section_spacing"])
-    step = _crest_line_step(detected, spacing)
-    crest_fit = _fit_crest_model(
-        np.array([s.lateral for s in detected]),
-        np.array([s.crest_forward for s in detected]),
-        sign_floor=float(hm.cell_size),
-    )
-
-    def _no_wave(reason_flag: str) -> tuple[RunMetrics, pd.DataFrame]:
-        flags.append(reason_flag)
+    if not (ok_frac and ok_rms and ok_run and ok_edge):
+        # Name every failed gate, not just the first.
+        if not ok_frac:
+            flags.append(f"sparse_crest_line({detect_ratio:.0%}_of_sections)")
+        if not ok_rms:
+            flags.append(
+                f"incoherent_crest_line(fit_rms={crest_fit.rms:.2f}m)"
+                if crest_fit else "incoherent_crest_line(too_few_sections)")
+        if not ok_run:
+            flags.append(
+                f"wandering_crest_line(sign_run={crest_fit.sign_run})")
+        if not ok_edge:
+            flags.append(
+                f"crest_line_pinned_at_window_edge({pinned:.0%}_of_sections)")
         return RunMetrics(
             has_wave=False, confidence="none", n_sections=len(sections),
             n_detected=len(detected), face_fill_fraction=face_fill,
@@ -667,34 +735,8 @@ def compute_metrics(
             crest_fit_rms=crest_fit.rms if crest_fit else np.nan,
             crest_sign_run=crest_fit.sign_run if crest_fit else 0,
             cleanliness_std=_cleanliness(hm, variance, cfg, sections),
-            flags=flags,
+            gates=gates, flags=flags,
         ), table
-
-    detect_ratio = len(detected) / max(len(sections), 1)
-    if detect_ratio < float(m["crest_min_sections_fraction"]):
-        return _no_wave(f"sparse_crest_line({detect_ratio:.0%}_of_sections)")
-    if crest_fit is None:
-        return _no_wave("incoherent_crest_line(too_few_sections)")
-    if crest_fit.rms > float(m["crest_fit_rms_max"]):
-        return _no_wave(f"incoherent_crest_line(fit_rms={crest_fit.rms:.2f}m)")
-    if crest_fit.sign_run > int(m["crest_sign_run_max"]):
-        return _no_wave(f"wandering_crest_line(sign_run={crest_fit.sign_run})")
-
-    # A crest sitting on the far edge of the search window is not a crest: the
-    # surface is still rising when the window ends, so the real maximum lies
-    # outside face_region -- or the "crest" is monotone reconstruction
-    # distortion (the ZED single-frame capture bows upward with range). Such a
-    # line also reads crest_line_step = 0, so the coherence gate above cannot
-    # catch it. If most of the line hugs an edge, no wave is reported.
-    cell = float(fwd[1] - fwd[0]) if len(fwd) > 1 else 0.0
-    pinned = float(np.mean([
-        s.crest_forward >= fwd[-1] - cell - 1e-9
-        or s.crest_forward <= fwd[0] + cell + 1e-9
-        for s in detected
-    ]))
-    if pinned > float(m["max_edge_pinned_fraction"]):
-        return _no_wave(
-            f"crest_line_pinned_at_window_edge({pinned:.0%}_of_sections)")
 
     heights = np.array([s.crest_height for s in detected])
     crest_lat = np.array([s.lateral for s in detected])
@@ -791,6 +833,7 @@ def compute_metrics(
         n_detected=len(detected),
         face_fill_fraction=face_fill,
         confidence_cap=cap,
+        gates=gates,
         flags=flags,
     )
     del lat_all, vertex
