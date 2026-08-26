@@ -106,12 +106,20 @@ metrics:
   max_face_length: 6.0       # m, how far ahead of a crest to look for its trough
   min_valid_fraction: 0.5    # per section, real (non-NaN) cells required
   min_prominence: 0.08       # m, trough-to-crest below this is not a wave
-  min_detected_fraction: 0.4 # fraction of sections that must detect a crest
   max_crest_line_rms: 0.60   # m, quadratic fit residual before flagging
-  # A wave's crest line is smooth. If the crest's downrange position moves more
-  # than this per section step, the "detections" are noise and no wave is
-  # reported. Real calm water reads 0.375 here; a synthetic wave reads 0.050.
-  max_crest_step: 0.15
+  # Crest-line coherence gate. A real wake crest is a V/horseshoe, so its raw
+  # downrange step between sections is the V's angle, not noise -- what
+  # separates wake from calm water is SMOOTHNESS. The detected crest points
+  # are fit with a quadratic AND a symmetric V (whichever fits better); a wave
+  # is reported only if (a) the residual RMS is below crest_fit_rms_max,
+  # (b) at least crest_min_sections_fraction of sections detected, and (c) the
+  # residuals flip sign like noise around a good fit instead of wandering
+  # (longest same-sign run <= crest_sign_run_max). Reference numbers: the real
+  # calm-water capture reads 0.51 m fit RMS at 33% of sections; the 2026-08-26
+  # wake reads 0.16 m at 100%.
+  crest_fit_rms_max: 0.15    # m, residual RMS to the fitted crest model
+  crest_min_sections_fraction: 0.4
+  crest_sign_run_max: 8
   # A crest on the far edge of face_region means the surface was still rising
   # when the search window ended -- the real maximum is outside the window, or
   # the rise is monotone stereo distortion, and either way it is not a

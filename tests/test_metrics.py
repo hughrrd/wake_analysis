@@ -121,6 +121,102 @@ def test_curvature_separates_straight_from_curling(wake_cfg):
 # negative control and degradation
 # ----------------------------------------------------------------------
 
+def test_smoothness_gate_straight_crest_passes():
+    """(a) A straight transverse crest is trivially smooth."""
+    from wakepipe.metrics import _fit_crest_model
+
+    rng = np.random.default_rng(3)
+    lat = np.arange(-4, 4.01, 0.25)
+    fwd = 5.0 + rng.normal(0, 0.02, len(lat))
+    fit = _fit_crest_model(lat, fwd)
+    assert fit.rms < 0.15
+    assert fit.sign_run <= 8
+    assert fit.angle_deg((-4, 4)) > 80     # nearly transverse
+
+
+def test_smoothness_gate_v_crest_with_020_step_passes():
+    """(b) A V crest stepping 0.2 m per section is a wake, not noise."""
+    from wakepipe.metrics import _fit_crest_model
+
+    rng = np.random.default_rng(5)
+    lat = np.arange(-4, 4.01, 0.25)
+    fwd = 4.2 + 0.8 * np.abs(lat - 0.2) + rng.normal(0, 0.03, len(lat))
+    fit = _fit_crest_model(lat, fwd)
+    assert fit.kind == "v"
+    assert fit.rms < 0.15, f"V crest rejected at rms {fit.rms:.3f}"
+    assert fit.sign_run <= 8
+    # 0.8 m downrange per m lateral = 0.2 m per 0.25 m section.
+    assert fit.params[0] == pytest.approx(0.8, abs=0.05)
+    assert fit.angle_deg((-4, 4)) == pytest.approx(np.degrees(np.arctan2(1, 0.8)),
+                                                   abs=3)
+
+
+def test_smoothness_gate_random_walk_crest_fails():
+    """(c) A random walk with the SAME 0.2 m step magnitude must be rejected:
+    step size cannot separate it from the V above; smoothness can."""
+    from wakepipe.metrics import _fit_crest_model
+
+    rng = np.random.default_rng(11)
+    lat = np.arange(-4, 4.01, 0.25)
+    fwd = 5.0 + np.cumsum(rng.choice([-0.2, 0.2], len(lat)))
+    fit = _fit_crest_model(lat, fwd)
+    assert fit.rms > 0.15 or fit.sign_run > 8, (
+        f"random walk passed: rms {fit.rms:.3f}, sign run {fit.sign_run}")
+
+
+def test_longest_sign_run():
+    """(d) The sign-run statistic itself."""
+    from wakepipe.metrics import _longest_sign_run
+
+    assert _longest_sign_run(np.array([0.1, -0.1, 0.1, -0.1])) == 1
+    assert _longest_sign_run(np.array([0.1, 0.2, 0.3, -0.1, -0.2])) == 3
+    assert _longest_sign_run(np.array([-1.0] * 6 + [1.0] * 4)) == 6
+    # Residuals at/below the floor break a run instead of extending it.
+    assert _longest_sign_run(np.array([0.2, 0.01, 0.2, 0.2]), floor=0.05) == 2
+    assert _longest_sign_run(np.zeros(5)) == 0
+
+
+def test_confidence_caps(wake_cfg):
+    """A 1-frame window caps at low; calibration-corrected caps at medium."""
+    p = WakeParams(seed=61)
+    maps, foams = [], []
+    for xyz, colours, _ in wake_sequence(6, p, rgb=True):
+        fit = fit_datum(xyz.astype(np.float64), wake_cfg)
+        proj = fit.frame.project(xyz.astype(np.float64))
+        maps.append(rasterize(proj, wake_cfg))
+        foams.append(rasterize_scalar(proj, foam_from_rgb(colours, wake_cfg),
+                                      wake_cfg))
+    stack = temporal_average(maps, min_frames_per_cell=2)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        foam = np.nanmean(np.stack(foams), axis=0)
+
+    base, _ = compute_metrics(stack.mean, wake_cfg, variance=stack.variance,
+                              foam=foam, window_frames=6)
+    assert base.has_wave
+    assert base.confidence == "high" and base.confidence_cap == ""
+
+    s1, _ = compute_metrics(stack.mean, wake_cfg, variance=stack.variance,
+                            foam=foam, window_frames=1)
+    assert s1.confidence == "low"
+    assert s1.confidence_cap == "1-frame window"
+
+    s2, _ = compute_metrics(stack.mean, wake_cfg, variance=stack.variance,
+                            foam=foam, window_frames=6,
+                            calibration_corrected=True)
+    assert "calibration_corrected" in s2.flags
+    assert s2.confidence == "medium"
+    assert s2.confidence_cap == "calibration corrected"
+
+    # Both caps at once: the tighter one binds and is the one named.
+    s3, _ = compute_metrics(stack.mean, wake_cfg, variance=stack.variance,
+                            foam=foam, window_frames=1,
+                            calibration_corrected=True)
+    assert s3.confidence == "low"
+    assert s3.confidence_cap == "1-frame window"
+
+
 def test_monotone_rise_to_window_edge_is_not_a_wave(wake_cfg):
     """A surface still rising when face_region ends (the long-range stereo
     bowl of the single-frame ZED capture) must not report the window edge as a
@@ -265,11 +361,16 @@ def test_incoherent_detections_are_rejected(wake_cfg):
     summary, _ = compute_metrics(hm, wake_cfg)
     assert summary.has_wave is False
     assert summary.confidence == "none"
-    assert any("incoherent_crest_line" in f for f in summary.flags)
+    # Whichever coherence gate fired, it must be one of them.
+    assert any(("incoherent_crest_line" in f) or ("sparse_crest_line" in f)
+               or ("wandering_crest_line" in f) for f in summary.flags)
 
 
 def test_a_real_wave_has_a_coherent_crest_line(wake_cfg):
-    """The complement: a genuine wave's crest drifts little between sections."""
+    """The complement: a genuine wave's crest tracks a low-order model."""
     summary, _, _ = build(WakeParams(seed=51), wake_cfg)
     assert summary.has_wave
-    assert summary.crest_line_step < 0.15
+    assert summary.crest_fit_kind in ("quadratic", "v")
+    assert summary.crest_fit_rms < 0.15
+    assert np.isfinite(summary.crest_step_median)
+    assert 0 < summary.crest_angle_deg <= 90

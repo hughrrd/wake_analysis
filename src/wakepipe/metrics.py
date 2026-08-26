@@ -45,25 +45,34 @@ class SectionMetrics:
 
 @dataclass
 class RunMetrics:
-    """Whole-run summary. `confidence` is one of high | low | none."""
+    """Whole-run summary. `confidence` is one of high | medium | low | none."""
 
     has_wave: bool
     confidence: str
     crest_height: float = np.nan          # m, at the peak of the wave
     crest_height_median: float = np.nan   # m, across detected sections
-    face_steepness: float = np.nan
-    wavelength: float = np.nan
+    face_steepness: float = np.nan        # along the local crest normal
+    wavelength: float = np.nan            # along the local crest normal
     usable_width: float = np.nan
     crest_curvature: float = np.nan
     crest_forward_at_peak: float = np.nan
     crest_line_rms: float = np.nan
-    crest_line_step: float = np.nan   # m of downrange drift per section step
-    cleanliness_std: float = np.nan     # m, mean temporal std over the face
-    pocket_length: float = np.nan
+    # Median |downrange step| between adjacent sections. Kept for continuity;
+    # it no longer gates anything (a curved crest steps by its V angle).
+    crest_step_median: float = np.nan
+    # The smoothness gate's fitted crest-line model.
+    crest_fit_kind: str = ""              # "quadratic" | "v"
+    crest_fit_params: list = field(default_factory=list)
+    crest_fit_rms: float = np.nan         # m, residual to the fitted model
+    crest_sign_run: int = 0               # longest same-sign residual run
+    crest_angle_deg: float = np.nan       # half-angle of the V from the track
+    cleanliness_std: float = np.nan       # m, mean temporal std over the face
+    pocket_length: float = np.nan         # m, arc length along the crest
     foam_fraction_on_face: float = np.nan
     n_sections: int = 0
     n_detected: int = 0
     face_fill_fraction: float = np.nan
+    confidence_cap: str = ""              # which rule capped the confidence
     flags: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -328,6 +337,117 @@ def _crest_line_step(
     return float(np.median(df[adjacent] / dl[adjacent] * spacing))
 
 
+@dataclass
+class CrestFit:
+    """Low-order model of the crest line fwd(lat), for the smoothness gate.
+
+    A real wake crest is a V/horseshoe: its downrange position changes between
+    sections by the V's angle, so the raw step magnitude cannot separate wake
+    from noise. Smoothness can: a wake tracks a low-order curve tightly, calm
+    water does not (0.16 m residual RMS on the 2026-08-26 wake against 0.51 m
+    on the calm-water capture, with the same ~0.2-0.3 m raw steps).
+    """
+
+    kind: str                 # "quadratic" | "v"
+    params: list[float]       # quadratic: [a, b, c]; v: [slope, lat0, offset]
+    rms: float                # m, residual RMS of detected crests to the model
+    resid: np.ndarray         # residuals ordered by lateral
+    sign_run: int             # longest same-sign residual run
+
+    def predict(self, lat: np.ndarray) -> np.ndarray:
+        lat = np.asarray(lat, dtype=np.float64)
+        if self.kind == "v":
+            slope, lat0, off = self.params
+            return off + slope * np.abs(lat - lat0)
+        return np.polyval(self.params, lat)
+
+    def slope(self, lat: np.ndarray) -> np.ndarray:
+        """d(fwd)/d(lat) of the fitted crest line."""
+        lat = np.asarray(lat, dtype=np.float64)
+        if self.kind == "v":
+            s, lat0, _ = self.params
+            return s * np.sign(lat - lat0)
+        a, b, _ = self.params
+        return 2 * a * lat + b
+
+    def angle_deg(self, lat_extent: tuple[float, float]) -> float:
+        """Half-angle of the V, measured from the downrange (track) axis.
+
+        90 deg = a straight transverse crest; small = a tight V. For the
+        quadratic the arm slope is taken at the outermost detected laterals.
+        """
+        if self.kind == "v":
+            arm = abs(self.params[0])
+        else:
+            arm = float(np.mean(np.abs(self.slope(np.array(lat_extent)))))
+        return float(np.degrees(np.arctan2(1.0, arm)))
+
+    def arc_length(self, lat_a: float, lat_b: float) -> float:
+        """Length along the fitted crest between two laterals (m)."""
+        lo, hi = sorted((float(lat_a), float(lat_b)))
+        if hi - lo < 1e-9:
+            return 0.0
+        grid = np.linspace(lo, hi, 101)
+        return float(np.trapezoid(np.sqrt(1.0 + self.slope(grid) ** 2), grid))
+
+
+def _longest_sign_run(resid: np.ndarray, floor: float = 0.0) -> int:
+    """Longest run of consecutive same-sign residuals (|r| <= floor breaks it).
+
+    White jitter around a good fit flips sign often; a crest line wandering
+    away from any smooth model stays on one side for long stretches.
+    """
+    best = cur = 0
+    prev = 0.0
+    for r in resid:
+        s = 0.0 if abs(r) <= floor else np.sign(r)
+        cur = cur + 1 if (s != 0 and s == prev) else (1 if s != 0 else 0)
+        prev = s
+        best = max(best, cur)
+    return int(best)
+
+
+def _fit_crest_model(
+    lat: np.ndarray, fwd: np.ndarray, sign_floor: float = 0.0,
+) -> CrestFit | None:
+    """Fit a quadratic and a symmetric V to the crest points; keep the better.
+
+    The V vertex `lat0` makes the model nonlinear, so it is grid-searched at
+    5 cm resolution with (slope, offset) solved by least squares at each
+    candidate. `sign_floor` (typically one raster cell) keeps quantization
+    out of the sign-run statistic: crest positions snap to the grid, so a
+    perfectly-tracked crest can sit a few millimetres to one side of the fit
+    for many sections without wandering anywhere.
+    """
+    good = np.isfinite(lat) & np.isfinite(fwd)
+    if good.sum() < 3:
+        return None
+    L, F = lat[good], fwd[good]
+    order = np.argsort(L)
+    L, F = L[order], F[order]
+
+    qc = np.polyfit(L, F, 2)
+    q_resid = F - np.polyval(qc, L)
+    q_rms = float(np.sqrt(np.mean(q_resid ** 2)))
+
+    v_best = None
+    for lat0 in np.arange(L.min(), L.max() + 1e-9, 0.05):
+        A = np.column_stack([np.abs(L - lat0), np.ones_like(L)])
+        coef, *_ = np.linalg.lstsq(A, F, rcond=None)
+        r = F - A @ coef
+        rms = float(np.sqrt(np.mean(r ** 2)))
+        if v_best is None or rms < v_best[0]:
+            v_best = (rms, [float(coef[0]), float(lat0), float(coef[1])], r)
+
+    if v_best is not None and v_best[0] < q_rms:
+        rms, params, resid = v_best
+        kind = "v"
+    else:
+        kind, params, rms, resid = "quadratic", [float(c) for c in qc], q_rms, q_resid
+    return CrestFit(kind=kind, params=params, rms=rms, resid=resid,
+                    sign_run=_longest_sign_run(resid, floor=sign_floor))
+
+
 def _fit_crest_line(lat: np.ndarray, fwd: np.ndarray) -> tuple[float, float, float]:
     """Quadratic fit fwd = a*lat^2 + b*lat + c. Returns (curvature a, vertex, rms)."""
     good = np.isfinite(lat) & np.isfinite(fwd)
@@ -395,11 +515,13 @@ def _usable_width(sections: list[SectionMetrics], fraction: float) -> float:
 
 def _pocket_and_foam(
     hm: Heightmap, foam: np.ndarray | None, cfg: Config,
-    sections: list[SectionMetrics],
+    sections: list[SectionMetrics], crest_fit: "CrestFit | None" = None,
 ) -> tuple[float, float]:
     """Pocket length (peak along the crest to whitewash onset) and face foam fraction.
 
-    Returns (nan, nan) when no colour is available.
+    With a fitted crest model the pocket is the ARC LENGTH along the curved
+    crest, not its lateral projection -- a rider rides the crest, not the
+    lateral axis. Returns (nan, nan) when no colour is available.
     """
     if foam is None:
         return np.nan, np.nan
@@ -435,6 +557,8 @@ def _pocket_and_foam(
                  for v in (foam_at_crest(s) for s in walk)]
         for k in range(len(walk) - runlen + 1):
             if all(foamy[k:k + runlen]):
+                if crest_fit is not None:
+                    return crest_fit.arc_length(peak.lateral, walk[k].lateral)
                 return abs(walk[k].lateral - peak.lateral)
         return np.nan
 
@@ -476,8 +600,15 @@ def compute_metrics(
     *,
     variance: np.ndarray | None = None,
     foam: np.ndarray | None = None,
+    window_frames: int | None = None,
+    calibration_corrected: bool = False,
 ) -> tuple[RunMetrics, pd.DataFrame]:
-    """Full Task 4 metric set. Returns (summary, per-section table)."""
+    """Full Task 4 metric set. Returns (summary, per-section table).
+
+    `window_frames` and `calibration_corrected` feed the confidence caps: a
+    1-frame window can never exceed `low`, and a calibration-corrected run can
+    never exceed `medium` (the binding rule is recorded in confidence_cap).
+    """
     if hm.inpainted is not None and hm.inpainted.any():
         raise InpaintedDataError(
             "metrics must not run on an inpainted heightmap; "
@@ -508,22 +639,46 @@ def compute_metrics(
         ), table
 
     # A coherent crest line is what distinguishes a wave from noise that
-    # happened to clear the prominence threshold. Checked before any metric is
+    # happened to clear the prominence threshold. A real crest is a
+    # V/horseshoe, so its raw downrange step between sections is the V's
+    # angle, not noise -- the discriminator is SMOOTHNESS: the detections must
+    # (a) track a low-order model (quadratic or symmetric V, whichever fits
+    # better) within crest_fit_rms_max, (b) cover enough sections, and (c)
+    # leave residuals that flip sign like noise around a good fit rather than
+    # wandering (sign-run test). The old step statistic is kept as
+    # crest_step_median but no longer gates. Checked before any metric is
     # reported, so calm water cannot produce a plausible-looking wave.
     spacing = float(m["section_spacing"])
     step = _crest_line_step(detected, spacing)
-    if not np.isfinite(step) or step > float(m["max_crest_step"]):
-        flags.append(
-            f"incoherent_crest_line(step={step:.2f}m)" if np.isfinite(step)
-            else "incoherent_crest_line(too_few_sections)"
-        )
+    crest_fit = _fit_crest_model(
+        np.array([s.lateral for s in detected]),
+        np.array([s.crest_forward for s in detected]),
+        sign_floor=float(hm.cell_size),
+    )
+
+    def _no_wave(reason_flag: str) -> tuple[RunMetrics, pd.DataFrame]:
+        flags.append(reason_flag)
         return RunMetrics(
             has_wave=False, confidence="none", n_sections=len(sections),
             n_detected=len(detected), face_fill_fraction=face_fill,
-            crest_line_step=step,
+            crest_step_median=step,
+            crest_fit_kind=crest_fit.kind if crest_fit else "",
+            crest_fit_params=list(crest_fit.params) if crest_fit else [],
+            crest_fit_rms=crest_fit.rms if crest_fit else np.nan,
+            crest_sign_run=crest_fit.sign_run if crest_fit else 0,
             cleanliness_std=_cleanliness(hm, variance, cfg, sections),
             flags=flags,
         ), table
+
+    detect_ratio = len(detected) / max(len(sections), 1)
+    if detect_ratio < float(m["crest_min_sections_fraction"]):
+        return _no_wave(f"sparse_crest_line({detect_ratio:.0%}_of_sections)")
+    if crest_fit is None:
+        return _no_wave("incoherent_crest_line(too_few_sections)")
+    if crest_fit.rms > float(m["crest_fit_rms_max"]):
+        return _no_wave(f"incoherent_crest_line(fit_rms={crest_fit.rms:.2f}m)")
+    if crest_fit.sign_run > int(m["crest_sign_run_max"]):
+        return _no_wave(f"wandering_crest_line(sign_run={crest_fit.sign_run})")
 
     # A crest sitting on the far edge of the search window is not a crest: the
     # surface is still rising when the window ends, so the real maximum lies
@@ -538,18 +693,24 @@ def compute_metrics(
         for s in detected
     ]))
     if pinned > float(m["max_edge_pinned_fraction"]):
-        flags.append(f"crest_line_pinned_at_window_edge({pinned:.0%}_of_sections)")
-        return RunMetrics(
-            has_wave=False, confidence="none", n_sections=len(sections),
-            n_detected=len(detected), face_fill_fraction=face_fill,
-            crest_line_step=step,
-            cleanliness_std=_cleanliness(hm, variance, cfg, sections),
-            flags=flags,
-        ), table
+        return _no_wave(
+            f"crest_line_pinned_at_window_edge({pinned:.0%}_of_sections)")
 
     heights = np.array([s.crest_height for s in detected])
     crest_lat = np.array([s.lateral for s in detected])
     crest_fwd = np.array([s.crest_forward for s in detected])
+
+    # A curved crest is oblique to the downrange axis, so quantities measured
+    # along that axis understate the wave: the true face is crossed along the
+    # LOCAL NORMAL to the fitted crest line. With crest slope s = d(fwd)/d(lat)
+    # a downrange gradient is shallower than the normal gradient by
+    # 1/sqrt(1+s^2), and successive (parallel) crests sit closer along the
+    # normal than along the track by the same factor.
+    for s in detected:
+        local = float(crest_fit.slope(np.array([s.lateral]))[0])
+        if np.isfinite(s.face_steepness):
+            s.face_steepness *= float(np.sqrt(1.0 + local ** 2))
+    table = pd.DataFrame([asdict(s) for s in sections])
 
     # Face steepness is reported where the wave is biggest, matching crest
     # height. Taking the max across all sections would instead report the
@@ -561,20 +722,46 @@ def compute_metrics(
     steep = np.array(core) if core else np.array(
         [s.face_steepness for s in detected])
 
-    curvature, vertex, line_rms = _fit_crest_line(crest_lat, crest_fwd)
-    pocket, foam_frac = _pocket_and_foam(hm, foam, cfg, sections)
+    wavelength = _estimate_wavelength(hm, cfg, sections)
+    if np.isfinite(wavelength):
+        strip = crest_lat[np.abs(crest_lat) <= float(m["centreline_halfwidth"])]
+        if strip.size:
+            s_med = float(np.median(np.abs(crest_fit.slope(strip))))
+            wavelength *= 1.0 / np.sqrt(1.0 + s_med ** 2)
 
-    detect_ratio = len(detected) / max(len(sections), 1)
-    if detect_ratio < float(m["min_detected_fraction"]):
-        flags.append(f"sparse_detection({detect_ratio:.0%}_of_sections)")
+    curvature, vertex, line_rms = _fit_crest_line(crest_lat, crest_fwd)
+    pocket, foam_frac = _pocket_and_foam(hm, foam, cfg, sections,
+                                         crest_fit=crest_fit)
+
     if face_fill < float(m["min_valid_fraction"]):
         flags.append(f"low_fill({face_fill:.0%})")
     if foam is None:
         flags.append("no_rgb_pocket_and_foam_unavailable")
     if np.isfinite(line_rms) and line_rms > float(m["max_crest_line_rms"]):
         flags.append(f"ragged_crest_line(rms={line_rms:.2f}m)")
+    if calibration_corrected:
+        flags.append("calibration_corrected")
 
-    confidence = "high" if not flags else "low"
+    # Confidence: quality flags cap it at low as before. Two structural rules
+    # sit on top, in RunMetrics.confidence_cap so the report can name them:
+    # a calibration-corrected run can never exceed medium (heights include a
+    # fitted error model), and a 1-frame window can never exceed low (no
+    # temporal evidence at all).
+    quality = [f for f in flags if f != "calibration_corrected"]
+    confidence = "high" if not quality else "low"
+    rank = {"none": 0, "low": 1, "medium": 2, "high": 3}
+    ceilings = []
+    if calibration_corrected:
+        ceilings.append(("medium", "calibration corrected"))
+    if window_frames == 1:
+        ceilings.append(("low", "1-frame window"))
+    cap = ""
+    if ceilings:
+        level, name = min(ceilings, key=lambda c: rank[c[0]])
+        if rank[level] <= rank[confidence]:
+            # Recorded even when flags already sit at the ceiling: the rule is
+            # a hard limit the reader should see next to the value.
+            confidence, cap = level, name
 
     summary = RunMetrics(
         has_wave=True,
@@ -585,18 +772,25 @@ def compute_metrics(
         crest_height_median=float(np.nanmedian(heights)),
         face_steepness=(float(np.nanmedian(steep))
                         if np.isfinite(steep).any() else np.nan),
-        wavelength=_estimate_wavelength(hm, cfg, sections),
+        wavelength=wavelength,
         usable_width=_usable_width(sections, float(m["usable_width_fraction"])),
         crest_curvature=curvature,
         crest_forward_at_peak=float(crest_fwd[np.nanargmax(heights)]),
         crest_line_rms=line_rms,
-        crest_line_step=step,
+        crest_step_median=step,
+        crest_fit_kind=crest_fit.kind,
+        crest_fit_params=list(crest_fit.params),
+        crest_fit_rms=crest_fit.rms,
+        crest_sign_run=crest_fit.sign_run,
+        crest_angle_deg=crest_fit.angle_deg(
+            (float(crest_lat.min()), float(crest_lat.max()))),
         cleanliness_std=_cleanliness(hm, variance, cfg, sections),
         pocket_length=pocket,
         foam_fraction_on_face=foam_frac,
         n_sections=len(sections),
         n_detected=len(detected),
         face_fill_fraction=face_fill,
+        confidence_cap=cap,
         flags=flags,
     )
     del lat_all, vertex
