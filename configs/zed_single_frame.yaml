@@ -1,0 +1,51 @@
+# Single-frame ZED SDK point-cloud save (e.g. data/raw/zed_single_2026-08-26.xyz).
+#
+# This export differs from the streamed test.xyz capture in every convention:
+#   - one frame, no Frame column, two leading `#` comment lines
+#   - METRES, not millimetres
+#   - SDK RIGHT_HANDED_Y_UP frame: X right, Y UP, camera looking down -Z
+#     (test.xyz is the IMAGE frame: Y down, +Z forward)
+#
+# The 2026-08-26 frame is NOT gravity-aligned (camera pitched down ~45 deg;
+# the datum's plane fit absorbs that before any gridding) and its far field
+# bows into a bowl (~ -0.2 m centre / +0.5 m lateral edges) — stereo depth
+# distortion, not wake geometry. The datum is therefore fit only to the
+# near-field flanks below, where RANSAC finds real water at ~12 mm residual.
+# The bowl remains visible in the heightmap; it is a camera-calibration issue,
+# not something this config corrects.
+
+capture:
+  fps: null            # single frame; no timestamps
+  units: m             # the SDK save writes metres
+  up_axis: y           # RIGHT_HANDED_Y_UP: Y is up ...
+  forward_axis: -z     # ... and the camera looks down -Z
+
+datum:
+  roi:
+    # Near-field flanks only: the transverse wake feature sits at |lat| < ~3 m,
+    # the stereo bowl takes over beyond ~5-6 m downrange, and fwd < 1 m is
+    # boat/transom clutter.
+    lateral_exclude: 3.0
+    lateral_max: 6.0
+    forward_min: 1.0
+    forward_max: 5.0
+    range_max: 8.0     # keep long-range bowl points out of the fit entirely
+
+raster:
+  cell_size: 0.05
+  # Forward extends past the fit region so the report shows the bowl honestly.
+  bounds:
+    forward: [1.0, 8.0]
+    lateral: [-6.0, 6.0]
+
+temporal:
+  window_frames: 1     # ONE frame: no temporal averaging is possible
+  min_frames_per_cell: 1   # the default 3 would blank every cell of a 1-frame run
+
+metrics:
+  # The whole rasterised extent: the central sections peak at ~5 m downrange
+  # and decay behind it, and cutting the window at 5 m pinned the crest search
+  # against the window edge (now also guarded by max_edge_pinned_fraction).
+  face_region:
+    forward: [1.0, 8.0]
+    lateral: [-4.0, 4.0]

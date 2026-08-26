@@ -8,9 +8,13 @@ extracts quantitative wave metrics for correlation against rider ratings.
 
 ## ⚠ Coordinate convention — read before adding a new export
 
-**The ZED export uses the IMAGE convention: X right, Y *DOWN*, Z forward.**
+**The streamed ZED export uses the IMAGE convention: X right, Y *DOWN*, Z
+forward.** The SDK's single-frame point-cloud save is different on every axis:
+RIGHT_HANDED_Y_UP (X right, Y **up**, camera looking down **−Z**) and
+**metres**, not millimetres — see `configs/zed_single_frame.yaml`.
 
-Up is therefore `-y`, which is why `capture.up_axis` accepts a sign. This was
+Up is therefore `-y` for the streamed export, which is why `capture.up_axis`
+accepts a sign. This was
 established empirically from the example capture (see
 [Findings](#findings-from-the-example-capture)) and it is easy to regress:
 getting the sign backwards silently swaps **crests for troughs**, and every
@@ -146,9 +150,9 @@ wakepipe report data/processed/synth_wake -c configs/synthetic.yaml
 | 5 — Visualisation & report | done |
 | GUI (Streamlit) | done |
 
-All stages are validated by a synthetic-wake test suite (132 tests, ~26 s, no
-large file needed) and have been run end-to-end on both a synthetic wake and the
-real calm-water capture.
+All stages are validated by a synthetic-wake test suite (139 tests, ~26 s, no
+large file needed) and have been run end-to-end on a synthetic wake, the real
+calm-water capture, and a single-frame ZED SDK export.
 
 **Foam/pocket metrics require RGB**, which the current example export lacks.
 The code path is complete and tested against synthetic colour; it activates
@@ -190,6 +194,12 @@ reports/             gitignored — generated figures
 Streams the file in blocks — nothing loads the whole export — converts source
 units to metres, and writes:
 
+Both ZED export shapes are accepted: the streamed `Frame,X,Y,Z` CSV (split
+into frames wherever the id changes) and the SDK's single-frame save (leading
+`#` comment lines, one space-delimited block, no frame column — ingested as
+exactly one frame with id 0, and never judged truncated against a median made
+of itself).
+
 ```
 data/processed/run01/
   full/frame_000000.npz     xyz float32 (N,3) [+ rgb uint8 (N,3)]
@@ -218,6 +228,12 @@ still water — removing boat pitch and roll without an IMU.
 Writes `datum.parquet` with inlier fraction, residual RMS, camera height, tilt
 and flags per frame. Frames failing `datum.quality`, or whose normal deviates
 from the sequence median, are flagged and skipped.
+
+Stereo depth error grows quadratically with range and can bow the far field
+into a bowl; `datum.roi.range_max` caps the slant range of the fit points so a
+plane is never fit across that bowl. Every frame's row records the region the
+plane was actually fit to (`fit_region`), and the report displays it — a datum
+is never presented without saying which water defined it.
 
 ### 3. Heightmap
 
@@ -254,6 +270,13 @@ Four detection subtleties, each found by the synthetic suite or the negative con
 - **Slope is only trusted on real cells.** The difference stencil must sit on
   cells that held points, so a gap spanned by smoothing cannot masquerade as a
   steep face.
+- **A crest on the search-window edge is not a crest.** A surface still rising
+  when `face_region` ends (the single-frame ZED capture bows upward with
+  range) puts the per-section argmax on the window's far edge in every
+  section — and such a line reads `crest_line_step = 0`, sailing through the
+  coherence gate below. Above `metrics.max_edge_pinned_fraction` of
+  edge-pinned sections, no wave is reported
+  (`crest_line_pinned_at_window_edge`).
 - **A wave needs a coherent crest line.** Prominence alone is not enough: on the
   real calm-water capture 16 of 49 sections crossed the 8 cm threshold at the
   edges of the field of view, while the crest position wandered 3.1 → 6.6 m
@@ -318,7 +341,7 @@ raises a clear error unless `capture.fps` is set.
 .venv/bin/python -m pytest -q
 ```
 
-132 tests, ~26 s, no large file required. `wakepipe.synth_wake` generates
+139 tests, ~26 s, no large file required. `wakepipe.synth_wake` generates
 parameterised wake surfaces — crest height, wavelength, face steepness,
 crest-line curvature, width, pocket/whitewash with synthetic RGB — in the same
 camera convention as the real export, with range-dependent stereo noise and
@@ -373,6 +396,28 @@ stays healthy across all 396 usable frames: residual RMS 16.4 mm median,
 camera height 1.008 m with 25 mm spread, 0 frames flagged. The paired reports
 are `reports/full_capture_report.png` (calm water, no wave) and
 `reports/synth_wake_report.png` (synthetic wake, all metrics recovered).
+
+### Findings from the 2026-08-26 single-frame capture
+
+`data/raw/zed_single_2026-08-26.xyz` — 69 MB, one ZED SDK frame, 2,302,790
+points, metres, RIGHT_HANDED_Y_UP, no RGB, camera pitched down ~45°. Run
+end-to-end with `configs/zed_single_frame.yaml` into
+`data/processed/zed_single_2026-08-26`.
+
+- Datum fit to the near-field flanks only (3≤|lat|≤6 m, fwd 1–5 m, range≤8 m):
+  camera **2.363 m** above water, inlier RMS **11.5 mm**, inlier fraction 0.50.
+  The port flank is planar to ±13 cm out to 18 m downrange — real still water.
+- Relative to that datum the whole starboard side is elevated (+0.5 → +1.7 m,
+  growing with range) and the elevation **persists undecayed to 26 m
+  downrange**, which wake geometry would not do. This looks like a one-sided
+  stereo calibration/rectification error, with a genuine ~±0.3 m transverse
+  near-field feature superimposed near the centreline. **Treat as a camera
+  calibration issue** until a multi-frame capture can separate the two.
+- The pipeline reports `has_wave=False`, `confidence=none`,
+  `incoherent_crest_line(step=0.15m)`: all 33 sections detect a crest
+  (0.28–0.95 m, horseshoe-shaped line peaking at fwd ≈ 4.8 m) but the line's
+  drift per section step sits just above the coherence gate. No metric was
+  invented from it. Report: `reports/zed_single_2026-08-26_report.png`.
 
 ### Measured throughput
 
