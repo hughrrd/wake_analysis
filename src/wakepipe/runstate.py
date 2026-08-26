@@ -17,8 +17,9 @@ from typing import Any
 
 STATE_FILE = "run_state.json"
 
-# Stage order is also the execution order.
-STAGES = ("convert", "datum", "heightmap", "metrics", "report")
+# Stage order is also the execution order. `flatten` is the optional
+# calibration-correction stage; it is skipped unless flatten.enabled.
+STAGES = ("convert", "datum", "flatten", "heightmap", "metrics", "report")
 
 PENDING, RUNNING, COMPLETE, FAILED, SKIPPED = (
     "pending", "running", "complete", "failed", "skipped",
@@ -76,6 +77,14 @@ class RunState:
         for s in self.stages:
             if s.name == name:
                 return s
+        if name in STAGES:
+            # A state file written before this stage existed (e.g. `flatten`
+            # added 2026-08): backfill it at its pipeline position.
+            s = StageState(name=name)
+            order = {n: i for i, n in enumerate(STAGES)}
+            self.stages.append(s)
+            self.stages.sort(key=lambda x: order.get(x.name, len(STAGES)))
+            return s
         raise KeyError(f"unknown stage {name!r}")
 
     # -- transitions -----------------------------------------------------
@@ -151,6 +160,10 @@ def infer_state(run_dir: str | Path) -> RunState:
     # The report is a figure outside the run directory.
     if (Path("reports") / f"{run_dir.name}_report.png").exists():
         state.stage("report").status = COMPLETE
+    # Flatten is optional: its artefact proves it ran; otherwise it was (or
+    # would have been) skipped, which must not leave the run looking partial.
+    state.stage("flatten").status = (
+        COMPLETE if (run_dir / "flatten.json").exists() else SKIPPED)
 
     manifest = run_dir / "manifest.json"
     if manifest.exists():

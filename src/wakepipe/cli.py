@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from .config import load_config
-from .pipeline import run_datum, run_heightmap, run_metrics
+from .pipeline import run_datum, run_flatten, run_heightmap, run_metrics
 from .runner import write_config_snapshot
 from .store import convert
 from .xyz_reader import sniff_schema
@@ -92,6 +92,13 @@ def cmd_datum(args) -> int:
     return 0
 
 
+def cmd_flatten(args) -> int:
+    cfg = load_config(args.config)
+    _snapshot(args.run, cfg)
+    run_flatten(args.run, cfg, voxel=not args.full_res)
+    return 0
+
+
 def cmd_heightmap(args) -> int:
     cfg = load_config(args.config)
     _snapshot(args.run, cfg)
@@ -171,6 +178,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="fit on the full-res store instead of the voxel store")
     _add_common(p)
     p.set_defaults(func=cmd_datum)
+
+    p = sub.add_parser("flatten",
+                       help="fit the optional calibration correction "
+                            "(no-op unless flatten.enabled)")
+    p.add_argument("run", type=Path)
+    p.add_argument("--full-res", action="store_true",
+                   help="fit on the full-res store instead of the voxel store")
+    _add_common(p)
+    p.set_defaults(func=cmd_flatten)
 
     p = sub.add_parser("heightmap", help="rasterise and temporally average")
     p.add_argument("run", type=Path)

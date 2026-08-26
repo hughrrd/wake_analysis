@@ -81,7 +81,8 @@ def execute(
 
     # Imported here so a failure in one stage's dependencies cannot stop the
     # runner from recording the error.
-    from .pipeline import run_datum, run_heightmap, run_metrics
+    from .flatten import flatten_enabled
+    from .pipeline import run_datum, run_flatten, run_heightmap, run_metrics
     from .report import build_report
     from .store import convert
 
@@ -110,9 +111,17 @@ def execute(
             f"rgb={meta['has_rgb']}")
         return True
 
+    def _flatten():
+        if not flatten_enabled(cfg):
+            log("[flatten] disabled in config -- skipped")
+            state.skip_stage("flatten")
+            return
+        run_flatten(run_dir, cfg, log=log)
+
     actions = {
         "convert": _convert,
         "datum": lambda: run_datum(run_dir, cfg, log=log),
+        "flatten": _flatten,
         "heightmap": lambda: run_heightmap(run_dir, cfg, log=log),
         "metrics": lambda: run_metrics(run_dir, cfg, log=log),
         "report": lambda: log(f"[report] wrote {build_report(run_dir, cfg)}"),
