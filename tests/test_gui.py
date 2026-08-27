@@ -148,7 +148,7 @@ def test_app_lists_an_existing_run(tmp_path, monkeypatch):
     processed.mkdir(parents=True)
     (processed / "manifest.json").write_text("{}")
     (processed / "metrics.json").write_text(
-        '{"has_wave": false, "confidence": "none", "crest_height": null}')
+        '{"has_wave": false, "measurement_confidence": "none", "crest_height": null}')
     (tmp_path / "configs").mkdir(exist_ok=True)
     monkeypatch.chdir(tmp_path)
 

@@ -31,12 +31,21 @@ class SectionMetrics:
     """Per-lateral-cross-section wave measurements. NaN where undetected."""
 
     lateral: float
-    crest_height: float = np.nan      # m, trough-to-crest
+    crest_height: float = np.nan      # m, trough-to-crest (detection trough)
     crest_forward: float = np.nan     # m, downrange position of the crest
     crest_elevation: float = np.nan   # m, crest height above datum
-    trough_forward: float = np.nan
+    trough_forward: float = np.nan    # detection trough (within one face length)
     trough_elevation: float = np.nan
-    face_steepness: float = np.nan    # max |dh/dfwd| on the front face
+    # Transom-bounded trough: the minimum between the transom (or window
+    # start when capture.transom_offset_m is null) and the crest.
+    trough_depth: float = np.nan          # m BELOW datum, positive down
+    trough_depth_forward: float = np.nan  # m, its downrange position
+    face_height: float = np.nan           # m, crest elevation - trough elevation
+    # Mean slope of the face: face_height / horizontal distance trough->crest.
+    face_steepness: float = np.nan
+    # The old gradient-based measure: max |dh/dfwd| on the face, corrected to
+    # the local crest normal at the summary level.
+    steepness_datum: float = np.nan
     prominence: float = np.nan
     valid_fraction: float = np.nan
     detected: bool = False
@@ -45,13 +54,22 @@ class SectionMetrics:
 
 @dataclass
 class RunMetrics:
-    """Whole-run summary. `confidence` is one of high | medium | low | none."""
+    """Whole-run summary.
+
+    `measurement_confidence` (high | medium | low | none) describes how much
+    to trust the NUMBERS -- capture and processing quality -- not how good
+    the wave is. It is always accompanied by its reason.
+    """
 
     has_wave: bool
-    confidence: str
+    measurement_confidence: str
+    measurement_confidence_reason: str = ""
     crest_height: float = np.nan          # m, at the peak of the wave
     crest_height_median: float = np.nan   # m, across detected sections
-    face_steepness: float = np.nan        # along the local crest normal
+    face_height_median: float = np.nan    # m, crest-to-(transom-bounded)-trough
+    trough_depth_median: float = np.nan   # m below datum, positive down
+    face_steepness: float = np.nan        # face height / trough->crest run
+    steepness_datum: float = np.nan       # old gradient measure, crest normal
     wavelength: float = np.nan            # along the local crest normal
     usable_width: float = np.nan
     crest_curvature: float = np.nan
@@ -66,6 +84,13 @@ class RunMetrics:
     crest_fit_rms: float = np.nan         # m, residual to the fitted model
     crest_sign_run: int = 0               # longest same-sign residual run
     crest_angle_deg: float = np.nan       # half-angle of the V from the track
+    crest_vertex_lateral: float = np.nan  # m, signed (starboard +) V vertex
+    surf_side: str = "none"               # capture.surf_side
+    # Per-side (starboard/port) crest statistics plus surf/non-surf ratios.
+    per_side: dict = field(default_factory=dict)
+    # Curl indicators (provisional, never gates): per-side max face slope and
+    # lip-over-face bimodality fraction from the raw point store.
+    curl: dict = field(default_factory=dict)
     cleanliness_std: float = np.nan       # m, mean temporal std over the face
     pocket_length: float = np.nan         # m, arc length along the crest
     foam_fraction_on_face: float = np.nan
@@ -215,10 +240,11 @@ def measure_section(
         out.reason = "trough not ahead of crest"
         return out
 
-    # Face steepness: steepest descent between trough and crest. The gradient
-    # is only trusted where the central-difference stencil sits on cells that
-    # held real points -- smoothing spans small holes, and a slope measured
-    # across a gap is a slope measured on interpolation.
+    # Gradient-based steepness (steepness_datum): steepest descent between
+    # trough and crest. The gradient is only trusted where the
+    # central-difference stencil sits on cells that held real points --
+    # smoothing spans small holes, and a slope measured across a gap is a
+    # slope measured on interpolation.
     face = sm[i_trough:i_crest + 1]
     real = np.isfinite(profile)[i_trough:i_crest + 1]
     grad = _nan_gradient(face, dx)
@@ -227,7 +253,26 @@ def measure_section(
         supported[1:-1] = real[:-2] & real[2:]
         grad = np.where(supported, grad, np.nan)
     if np.isfinite(grad).any():
-        out.face_steepness = float(np.nanmax(np.abs(grad)))
+        out.steepness_datum = float(np.nanmax(np.abs(grad)))
+
+    # Transom-bounded trough: the deepest point between the transom (where
+    # known) and the crest. face_height and the headline face_steepness --
+    # face height over the horizontal trough->crest distance -- are measured
+    # from it: that drop is what a rider actually crosses.
+    transom = cfg.data.get("capture", {}).get("transom_offset_m")
+    lo2 = 0
+    if transom is not None:
+        lo2 = int(np.searchsorted(fwd, float(transom)))
+    lo2 = min(lo2, max(i_crest - 1, 0))
+    behind = sm[lo2:i_crest + 1]
+    if np.isfinite(behind).any():
+        i_deep = lo2 + int(np.nanargmin(behind))
+        out.trough_depth = float(-sm[i_deep])
+        out.trough_depth_forward = float(fwd[i_deep])
+        out.face_height = float(sm[i_crest] - sm[i_deep])
+        run_m = (i_crest - i_deep) * dx
+        if run_m > 0:
+            out.face_steepness = out.face_height / run_m
 
     out.detected = True
     return out
@@ -593,6 +638,88 @@ def _pocket_and_foam(
     return float(pocket) if np.isfinite(pocket) else np.nan, foam_frac
 
 
+def _per_side_summary(
+    detected: list[SectionMetrics], surf_side: str,
+) -> dict:
+    """Starboard/port crest statistics plus surf/non-surf ratios.
+
+    Lateral is boat-starboard-positive (capture.camera_facing), so the split
+    is a plain sign test; the centreline section (|lat| < 1 cm) joins neither.
+    """
+    def stats(secs: list[SectionMetrics]) -> dict:
+        if not secs:
+            return {"n_sections": 0}
+        def med(vals):
+            vals = [v for v in vals if np.isfinite(v)]
+            return float(np.median(vals)) if vals else float("nan")
+        peak = max(secs, key=lambda s: s.crest_height)
+        return {
+            "n_sections": len(secs),
+            "peak_crest_height": float(peak.crest_height),
+            "crest_forward_at_peak": float(peak.crest_forward),
+            "median_crest_height": med([s.crest_height for s in secs]),
+            "median_face_height": med([s.face_height for s in secs]),
+            "median_trough_depth": med([s.trough_depth for s in secs]),
+            "median_face_steepness": med([s.face_steepness for s in secs]),
+            "max_face_slope": (max((s.steepness_datum for s in secs
+                                    if np.isfinite(s.steepness_datum)),
+                                   default=float("nan"))),
+        }
+
+    out = {
+        "starboard": stats([s for s in detected if s.lateral > 1e-9]),
+        "port": stats([s for s in detected if s.lateral < -1e-9]),
+    }
+    if surf_side in ("starboard", "port"):
+        surf = out[surf_side]
+        non = out["port" if surf_side == "starboard" else "starboard"]
+        ratios = {}
+        for key in ("peak_crest_height", "median_face_height",
+                    "median_trough_depth", "median_face_steepness",
+                    "max_face_slope"):
+            a, b = surf.get(key, np.nan), non.get(key, np.nan)
+            ratios[key] = (float(a / b)
+                           if np.isfinite(a) and np.isfinite(b) and b != 0
+                           else float("nan"))
+        out["surf_over_nonsurf"] = ratios
+    return out
+
+
+def _curl_bimodality(
+    points: np.ndarray, crest_fit: "CrestFit", lat_lo: float, lat_hi: float,
+    *, band_halfwidth: float, gap: float, cell: float = 0.25,
+    min_points: int = 30,
+) -> dict[str, float]:
+    """Fraction of crest-band cells whose heights split into two clusters.
+
+    A curling lip puts points ABOVE the face at the same (lat, fwd): the
+    heights in a cell near the crest separate into two groups more than `gap`
+    apart. Reported per side as an indicator, never a gate.
+    """
+    lat, fwd, h = points[:, 0], points[:, 1], points[:, 2]
+    near = (np.abs(fwd - crest_fit.predict(lat)) <= band_halfwidth) \
+        & (lat >= lat_lo) & (lat <= lat_hi)
+    out = {}
+    for side, mask in (("starboard", near & (lat > 0)),
+                       ("port", near & (lat < 0))):
+        cells = np.floor(lat[mask] / cell).astype(np.int64)
+        hh = h[mask]
+        n_cells = n_split = 0
+        for c in np.unique(cells):
+            v = np.sort(hh[cells == c])
+            if len(v) < min_points:
+                continue
+            n_cells += 1
+            # Largest gap between consecutive heights, requiring a real
+            # cluster (>=20% of points) on each side of the split.
+            k0 = max(1, int(0.2 * len(v)))
+            gaps = np.diff(v)[k0 - 1:len(v) - k0]
+            if gaps.size and gaps.max() > gap:
+                n_split += 1
+        out[side] = float(n_split / n_cells) if n_cells else float("nan")
+    return out
+
+
 # ----------------------------------------------------------------------
 # top level
 # ----------------------------------------------------------------------
@@ -605,6 +732,7 @@ def compute_metrics(
     foam: np.ndarray | None = None,
     window_frames: int | None = None,
     calibration_corrected: bool = False,
+    points_provider=None,
 ) -> tuple[RunMetrics, pd.DataFrame]:
     """Full Task 4 metric set. Returns (summary, per-section table).
 
@@ -706,7 +834,9 @@ def compute_metrics(
     if not ok_any:
         flags.append("no_wave_detected")
         return RunMetrics(
-            has_wave=False, confidence="none", n_sections=len(sections),
+            has_wave=False, measurement_confidence="none",
+            measurement_confidence_reason="no wave certified",
+            n_sections=len(sections),
             n_detected=0, face_fill_fraction=face_fill,
             cleanliness_std=_cleanliness(hm, variance, cfg, sections),
             gates=gates, flags=flags,
@@ -727,7 +857,9 @@ def compute_metrics(
             flags.append(
                 f"crest_line_pinned_at_window_edge({pinned:.0%}_of_sections)")
         return RunMetrics(
-            has_wave=False, confidence="none", n_sections=len(sections),
+            has_wave=False, measurement_confidence="none",
+            measurement_confidence_reason="no wave certified",
+            n_sections=len(sections),
             n_detected=len(detected), face_fill_fraction=face_fill,
             crest_step_median=step,
             crest_fit_kind=crest_fit.kind if crest_fit else "",
@@ -742,27 +874,34 @@ def compute_metrics(
     crest_lat = np.array([s.lateral for s in detected])
     crest_fwd = np.array([s.crest_forward for s in detected])
 
-    # A curved crest is oblique to the downrange axis, so quantities measured
+    # A curved crest is oblique to the downrange axis, so gradients measured
     # along that axis understate the wave: the true face is crossed along the
     # LOCAL NORMAL to the fitted crest line. With crest slope s = d(fwd)/d(lat)
     # a downrange gradient is shallower than the normal gradient by
     # 1/sqrt(1+s^2), and successive (parallel) crests sit closer along the
-    # normal than along the track by the same factor.
+    # normal than along the track by the same factor. Applies to the
+    # gradient-based steepness_datum; the headline face_steepness is a plain
+    # height-over-run ratio in the section plane.
     for s in detected:
         local = float(crest_fit.slope(np.array([s.lateral]))[0])
-        if np.isfinite(s.face_steepness):
-            s.face_steepness *= float(np.sqrt(1.0 + local ** 2))
+        if np.isfinite(s.steepness_datum):
+            s.steepness_datum *= float(np.sqrt(1.0 + local ** 2))
     table = pd.DataFrame([asdict(s) for s in sections])
 
-    # Face steepness is reported where the wave is biggest, matching crest
-    # height. Taking the max across all sections would instead report the
-    # noisiest section: the maximum of ~40 noisy estimates is biased high.
+    # Steepness is reported where the wave is biggest, matching crest height.
+    # Taking the max across all sections would instead report the noisiest
+    # section: the maximum of ~40 noisy estimates is biased high.
     peak_h = float(np.nanmax(heights))
-    core = [s.face_steepness for s in detected
-            if s.crest_height >= float(m["steepness_core_fraction"]) * peak_h
-            and np.isfinite(s.face_steepness)]
-    steep = np.array(core) if core else np.array(
-        [s.face_steepness for s in detected])
+
+    def _core(attr: str) -> np.ndarray:
+        core = [getattr(s, attr) for s in detected
+                if s.crest_height >= float(m["steepness_core_fraction"]) * peak_h
+                and np.isfinite(getattr(s, attr))]
+        return np.array(core) if core else np.array(
+            [getattr(s, attr) for s in detected])
+
+    steep = _core("face_steepness")
+    steep_old = _core("steepness_datum")
 
     wavelength = _estimate_wavelength(hm, cfg, sections)
     if np.isfinite(wavelength):
@@ -784,11 +923,12 @@ def compute_metrics(
     if calibration_corrected:
         flags.append("calibration_corrected")
 
-    # Confidence: quality flags cap it at low as before. Two structural rules
-    # sit on top, in RunMetrics.confidence_cap so the report can name them:
-    # a calibration-corrected run can never exceed medium (heights include a
-    # fitted error model), and a 1-frame window can never exceed low (no
-    # temporal evidence at all).
+    # Measurement confidence -- how much to trust the NUMBERS, not how good
+    # the wave is. Quality flags cap it at low as before; two structural
+    # rules sit on top, in RunMetrics.confidence_cap so the report can name
+    # them: a calibration-corrected run can never exceed medium (heights
+    # include a fitted error model), and a 1-frame window can never exceed
+    # low (no temporal evidence at all).
     quality = [f for f in flags if f != "calibration_corrected"]
     confidence = "high" if not quality else "low"
     rank = {"none": 0, "low": 1, "medium": 2, "high": 3}
@@ -804,16 +944,61 @@ def compute_metrics(
             # Recorded even when flags already sit at the ceiling: the rule is
             # a hard limit the reader should see next to the value.
             confidence, cap = level, name
+    reasons = []
+    if cap:
+        reasons.append(cap)
+    if calibration_corrected and cap != "calibration corrected":
+        reasons.append("calibration corrected")
+    if confidence == "low" and not cap and quality:
+        reasons.extend(quality)
+    reason = ", ".join(reasons) if reasons else "no caveats"
+
+    surf_side = str(cfg.data.get("capture", {}).get("surf_side", "none"))
+    per_side = _per_side_summary(detected, surf_side)
+
+    # Curl indicators. (a) is per-side max face slope, already in per_side;
+    # (b) needs the raw point store, supplied lazily so calm-water runs never
+    # pay for loading it.
+    ccfg = m.get("curl", {})
+    curl: dict = {"max_face_slope": {
+        side: per_side[side].get("max_face_slope", float("nan"))
+        for side in ("starboard", "port")}}
+    points = points_provider() if points_provider is not None else None
+    if points is not None:
+        curl["bimodal_fraction"] = _curl_bimodality(
+            np.asarray(points, dtype=np.float64), crest_fit,
+            float(crest_lat.min()), float(crest_lat.max()),
+            band_halfwidth=float(ccfg.get("band_halfwidth", 0.5)),
+            gap=float(ccfg.get("bimodal_gap", 0.15)),
+        )
+    else:
+        curl["bimodal_fraction"] = {"starboard": float("nan"),
+                                    "port": float("nan")}
+    slope_thr = float(ccfg.get("max_face_slope", 1.0))
+    frac_thr = float(ccfg.get("bimodal_fraction", 0.1))
+    for side in ("starboard", "port"):
+        a = curl["max_face_slope"].get(side, float("nan"))
+        b = curl["bimodal_fraction"].get(side, float("nan"))
+        if (np.isfinite(a) and a > slope_thr) or (np.isfinite(b)
+                                                  and b > frac_thr):
+            flags.append(f"possible_curl({side})")
 
     summary = RunMetrics(
         has_wave=True,
-        confidence=confidence,
+        measurement_confidence=confidence,
+        measurement_confidence_reason=reason,
         # The wave's height is the height at its peak -- that is what a rider
         # meets. The median across sections is reported alongside it.
         crest_height=float(np.nanmax(heights)),
         crest_height_median=float(np.nanmedian(heights)),
+        face_height_median=float(np.nanmedian(
+            [s.face_height for s in detected])),
+        trough_depth_median=float(np.nanmedian(
+            [s.trough_depth for s in detected])),
         face_steepness=(float(np.nanmedian(steep))
                         if np.isfinite(steep).any() else np.nan),
+        steepness_datum=(float(np.nanmedian(steep_old))
+                         if np.isfinite(steep_old).any() else np.nan),
         wavelength=wavelength,
         usable_width=_usable_width(sections, float(m["usable_width_fraction"])),
         crest_curvature=curvature,
@@ -826,6 +1011,11 @@ def compute_metrics(
         crest_sign_run=crest_fit.sign_run,
         crest_angle_deg=crest_fit.angle_deg(
             (float(crest_lat.min()), float(crest_lat.max()))),
+        crest_vertex_lateral=(float(crest_fit.params[1])
+                              if crest_fit.kind == "v" else vertex),
+        surf_side=surf_side,
+        per_side=per_side,
+        curl=curl,
         cleanliness_std=_cleanliness(hm, variance, cfg, sections),
         pocket_length=pocket,
         foam_fraction_on_face=foam_frac,
@@ -836,7 +1026,7 @@ def compute_metrics(
         gates=gates,
         flags=flags,
     )
-    del lat_all, vertex
+    del lat_all
     return summary, table
 
 

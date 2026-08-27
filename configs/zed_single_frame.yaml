@@ -19,6 +19,11 @@ capture:
   units: m             # the SDK save writes metres
   up_axis: y           # RIGHT_HANDED_Y_UP: Y is up ...
   forward_axis: -z     # ... and the camera looks down -Z
+  camera_facing: aft   # tower hardtop mount looking aft at the wake
+  # Estimate for the 255X hardtop aft-edge mount -- MEASURE. Aft edge of the
+  # hardtop is roughly 1.5-2 m forward of the transom.
+  transom_offset_m: 1.75
+  surf_side: starboard # Aug 25 session surfed the starboard side (camera-left)
 
 datum:
   roi:

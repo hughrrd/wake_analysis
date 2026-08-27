@@ -105,7 +105,7 @@ def test_infer_state_from_artefacts(tmp_path):
 def test_infer_state_complete_run(tmp_path, monkeypatch):
     run = _make_run(tmp_path / "done",
                     artefacts=["manifest.json", "datum.parquet", "heightmap.npz"],
-                    metrics={"has_wave": True, "confidence": "high"})
+                    metrics={"has_wave": True, "measurement_confidence": "high"})
     reports = tmp_path / "reports"
     reports.mkdir()
     (reports / "done_report.png").write_text("x")
@@ -177,7 +177,7 @@ def test_read_headline_tolerates_missing_and_corrupt(tmp_path):
 
 def test_read_headline_extracts_only_known_keys(tmp_path):
     (tmp_path / "metrics.json").write_text(json.dumps(
-        {"has_wave": False, "confidence": "none", "crest_height": None,
+        {"has_wave": False, "measurement_confidence": "none", "crest_height": None,
          "some_internal_field": 1}))
     h = read_headline(tmp_path)
     assert h["has_wave"] is False

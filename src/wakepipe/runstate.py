@@ -198,7 +198,8 @@ def read_headline(run_dir: str | Path) -> dict[str, Any]:
             m = json.load(fh)
     except (OSError, json.JSONDecodeError):
         return {}
-    keys = ("has_wave", "confidence", "crest_height", "face_steepness",
+    keys = ("has_wave", "measurement_confidence",
+            "measurement_confidence_reason", "crest_height", "face_steepness",
             "pocket_length", "wavelength", "usable_width", "crest_curvature",
             "cleanliness_std", "n_detected", "n_sections")
     return {k: m.get(k) for k in keys if k in m}

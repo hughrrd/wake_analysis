@@ -16,6 +16,18 @@ capture:
   # (see configs/zed_single_frame.yaml).
   up_axis: -y
   forward_axis: z
+  # Which way the camera looks along the boat. The wake mount looks AFT, so
+  # boat starboard is camera-LEFT; 'forward' means starboard is camera-right.
+  # This sets the lateral sign once, at level-frame construction -- every
+  # "lateral (m, starboard +)" label downstream depends on it being correct.
+  camera_facing: aft
+  # Camera-to-transom distance along the track (m), positive aft. Purely for
+  # reporting: distances are also printed as "aft of transom" and the
+  # heightmap gets a transom line. null = unknown, camera-relative only.
+  transom_offset_m: null
+  # Which side the rider surfs: starboard | port | none. Drives the per-side
+  # (surf / non-surf) metric split.
+  surf_side: none
 
 convert:
   voxel_size: 0.02     # m; downsampled store cell size. null disables.
@@ -123,11 +135,14 @@ metrics:
   #   synthetic wake, 6-12 frame window                 0.044 m
   # The strict tolerance applies to temporally averaged windows. A single
   # frame carries surface texture that the temporal average would remove, so
-  # a 1-frame window gets the looser tolerance -- justified because calm
-  # water fails BOTH values (0.505 m is 2x the single-frame gate), and the
-  # 1-frame confidence cap already marks such runs as low-confidence.
-  # tests/test_metrics.py::test_calm_water_guard goes red if either value is
-  # ever loosened past calm water.
+  # a 1-frame window gets the looser tolerance, and the 1-frame confidence
+  # cap already marks such runs as low-confidence. Calm water fails both
+  # values -- but its fit RMS is a statistic of tracked NOISE and varies by
+  # realization: 0.505 m (Aug-13 datum build) and 0.283 m (2026-08-26 rerun)
+  # on the same capture. Calm also independently fails the sections gate
+  # (0.33-0.35 vs 0.4). tests/test_metrics.py::test_calm_water_guard runs
+  # BOTH stored calm realizations and goes red if any gate is loosened past
+  # either of them.
   crest_fit_rms_max: 0.15               # m, windows of 2+ frames
   crest_fit_rms_max_single_frame: 0.25  # m, 1-frame windows only
   crest_min_sections_fraction: 0.4      # zed 100%, calm 33%
@@ -157,3 +172,22 @@ metrics:
     cell_fraction: 0.5       # cell counts as foam at/above this foam fraction
     sample_halfwidth: 0.15   # m, patch sampled around a crest for foam
     onset_run: 3             # consecutive foamy sections needed to end the pocket
+
+# Scorecard: display name and target band per metric, rendered on the report
+# and in the GUI Runs view. The measured value is the SURF-SIDE one where a
+# per-side value exists, else the combined value. Absent metrics show "not
+# measured", never fail. No overall grade yet: that comes from the
+# rider-rating matrix.
+# anchor: 2026-08-26 reference wave (user: essentially the boat's best) --
+# recalibrate from rider ratings.
+scorecard:
+  face_height:           {label: "face height (m)",      range: [0.30, 0.50]}   # surf median 0.383
+  trough_depth:          {label: "trough depth (m)",     range: [-0.10, 0.15]}  # surf median -0.010
+  crest_height:          {label: "crest height (m)",     range: [0.70, 1.05]}   # surf peak 0.878
+  face_steepness:        {label: "face steepness",       range: [0.08, 0.20]}   # surf median 0.120
+  wavelength:            {label: "wavelength (m)",       range: [4.10, 6.20]}
+  usable_width:          {label: "usable width (m)",     range: [3.20, 4.80]}
+  crest_angle_deg:       {label: "crest angle (deg)",    range: [47.0, 71.0]}
+  pocket_length:         {label: "pocket length (m)",    range: [1.50, 3.50]}
+  foam_fraction_on_face: {label: "foam on face",         range: [0.00, 0.15]}
+  cleanliness_std:       {label: "cleanliness (m std)",  range: [0.00, 0.03]}

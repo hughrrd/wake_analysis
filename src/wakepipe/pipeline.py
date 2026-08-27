@@ -51,6 +51,7 @@ def run_datum(
         row = {"frame_id": fid, **f.diagnostics()}
         row["normal"] = json.dumps(row["normal"])
         row["forward"] = json.dumps(row["forward"])
+        row["lateral"] = json.dumps(row["lateral"])
         row["flags"] = ";".join(row["flags"])
         rows.append(row)
     df = pd.DataFrame(rows)
@@ -258,7 +259,7 @@ def run_heightmap(
 
 def _rebuild_fit(row) -> PlaneFit:
     """Reconstruct the plane frame stored in datum.parquet."""
-    from .datum import _build_frame
+    from .datum import PlaneFrame, _build_frame
 
     n = np.array(json.loads(row.normal), dtype=np.float64)
     # The stored fitted forward vector, so the rebuild matches the original fit
@@ -267,7 +268,17 @@ def _rebuild_fit(row) -> PlaneFit:
     stored = getattr(row, "forward", None)
     fwd_hint = (np.array(json.loads(stored), dtype=np.float64)
                 if stored is not None else np.array([0.0, 0.0, 1.0]))
-    frame = _build_frame(n, float(row.camera_height), fwd_hint)
+    stored_lat = getattr(row, "lateral", None)
+    if stored_lat is not None:
+        # Exact stored basis: the lateral sign encodes capture.camera_facing,
+        # which the rebuild must not re-derive without the config.
+        frame = PlaneFrame(
+            normal=n, d=float(row.camera_height), forward=fwd_hint,
+            lateral=np.array(json.loads(stored_lat), dtype=np.float64))
+    else:
+        # Pre-camera_facing runs stored no lateral; they were camera-right
+        # positive, which _build_frame's 'forward' facing reproduces.
+        frame = _build_frame(n, float(row.camera_height), fwd_hint)
     return PlaneFit(
         frame=frame, inlier_fraction=float(row.inlier_fraction),
         residual_rms=float(row.residual_rms),
@@ -290,6 +301,37 @@ def load_heightmap(root: str | Path) -> TemporalStack:
         )
 
 
+def window_points_provider(root: Path, cfg: Config, stack):
+    """Lazy loader of the window's voxel points in the corrected level frame.
+
+    Handed to compute_metrics for the curl indicator; only called when a wave
+    was certified, so calm-water runs never pay for it.
+    """
+    def provide() -> np.ndarray | None:
+        datum = pd.read_parquet(root / "datum.parquet")
+        wanted = (set(int(i) for i in stack.frame_ids)
+                  if stack.frame_ids is not None else None)
+        man = Manifest(root)
+        paths = {int(Path(p).stem.split("_")[-1]): p
+                 for p in man.paths(voxel=bool(cfg.section("convert",
+                                                           "voxel_size")))}
+        model = _load_flatten(root, cfg)
+        chunks = []
+        for row in datum[datum.ok].itertuples():
+            fid = int(row.frame_id)
+            if fid not in paths or (wanted is not None and fid not in wanted):
+                continue
+            xyz = load_frame(paths[fid]).xyz.astype(np.float64)
+            proj = _rebuild_fit(row).frame.project(xyz)
+            if model is not None:
+                from .flatten import camera_azimuth
+                proj[:, 2] -= model.correction(
+                    camera_azimuth(xyz, cfg), np.linalg.norm(xyz, axis=1))
+            chunks.append(proj)
+        return np.concatenate(chunks) if chunks else None
+    return provide
+
+
 def run_metrics(root: str | Path, cfg: Config, *, log=print):
     """Task 4 over a processed run; writes metrics.csv and metrics.json."""
     root = Path(root)
@@ -298,6 +340,7 @@ def run_metrics(root: str | Path, cfg: Config, *, log=print):
         stack.mean, cfg, variance=stack.variance, foam=stack.foam,
         window_frames=int(stack.window),
         calibration_corrected=flatten_enabled(cfg),
+        points_provider=window_points_provider(root, cfg, stack),
     )
     table.to_csv(root / "metrics.csv", index=False)
     payload = summary.to_dict()
@@ -305,9 +348,9 @@ def run_metrics(root: str | Path, cfg: Config, *, log=print):
     with open(root / "metrics.json", "w") as fh:
         json.dump(payload, fh, indent=2, default=float)
 
-    cap = f" (capped: {summary.confidence_cap})" if summary.confidence_cap else ""
     log(f"[metrics] wave detected: {summary.has_wave} "
-        f"(confidence {summary.confidence}{cap})")
+        f"(measurement confidence {summary.measurement_confidence} — "
+        f"{summary.measurement_confidence_reason})")
     if summary.gates:
         log("[metrics] gates:")
         for g in summary.gates:
@@ -323,16 +366,40 @@ def run_metrics(root: str | Path, cfg: Config, *, log=print):
             f"sign run {summary.crest_sign_run}, "
             f"step median {summary.crest_step_median:.2f} m)")
     if summary.has_wave:
+        transom = cfg.data.get("capture", {}).get("transom_offset_m")
+        aft = (f" (~{summary.crest_forward_at_peak - float(transom):.1f} m "
+               f"aft of transom)" if transom is not None else "")
         log(f"[metrics] crest angle    {summary.crest_angle_deg:.1f} deg "
             f"(half-angle of the V from the track)")
         log(f"[metrics] crest height   {summary.crest_height:.3f} m "
             f"(median {summary.crest_height_median:.3f})")
-        log(f"[metrics] face steepness {summary.face_steepness:.3f}")
+        log(f"[metrics] crest peak     {summary.crest_forward_at_peak:.2f} m "
+            f"from camera{aft}")
+        log(f"[metrics] face height    {summary.face_height_median:.3f} m "
+            f"median; trough depth {summary.trough_depth_median:.3f} m")
+        log(f"[metrics] face steepness {summary.face_steepness:.3f} "
+            f"(gradient measure {summary.steepness_datum:.3f})")
         log(f"[metrics] wavelength     {summary.wavelength:.2f} m")
         log(f"[metrics] usable width   {summary.usable_width:.2f} m")
         log(f"[metrics] crest curvature {summary.crest_curvature:+.4f} 1/m")
+        log(f"[metrics] V vertex at lateral {summary.crest_vertex_lateral:+.2f} m")
         log(f"[metrics] pocket length  {summary.pocket_length:.2f} m")
         log(f"[metrics] foam on face   {summary.foam_fraction_on_face:.3f}")
+        if summary.per_side:
+            for side in ("starboard", "port"):
+                st = summary.per_side.get(side, {})
+                if st.get("n_sections"):
+                    tag = (" (surf side)" if summary.surf_side == side else "")
+                    log(f"[metrics] {side:<9}{tag}: peak "
+                        f"{st['peak_crest_height']:.3f} m @ fwd "
+                        f"{st['crest_forward_at_peak']:.2f} m, face "
+                        f"{st['median_face_height']:.3f} m, trough "
+                        f"{st['median_trough_depth']:+.3f} m, max slope "
+                        f"{st['max_face_slope']:.2f}")
+            bf = summary.curl.get("bimodal_fraction", {})
+            log(f"[metrics] curl indicators: bimodal fraction "
+                f"stbd {bf.get('starboard', float('nan')):.2f} / "
+                f"port {bf.get('port', float('nan')):.2f}")
     if np.isfinite(summary.cleanliness_std):
         log(f"[metrics] cleanliness    {summary.cleanliness_std * 1000:.1f} mm "
             f"temporal std")

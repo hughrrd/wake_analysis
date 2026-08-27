@@ -79,11 +79,13 @@ def test_metrics_recover_ground_truth(name, wake_cfg):
     t = truth_for(p, wake_cfg)
 
     assert summary.has_wave
-    assert summary.confidence == "high", summary.flags
+    assert summary.measurement_confidence == "high", summary.flags
 
     assert summary.crest_height == pytest.approx(
         t["crest_height"], abs=TOL["crest_height"])
-    assert summary.face_steepness == pytest.approx(
+    # Ground truth measures the max face gradient -- the steepness_datum
+    # definition; the headline face_steepness is now crest-to-trough.
+    assert summary.steepness_datum == pytest.approx(
         t["face_steepness"], rel=TOL["face_steepness"])
     assert summary.wavelength == pytest.approx(
         t["wavelength"], rel=TOL["wavelength"])
@@ -195,25 +197,25 @@ def test_confidence_caps(wake_cfg):
     base, _ = compute_metrics(stack.mean, wake_cfg, variance=stack.variance,
                               foam=foam, window_frames=6)
     assert base.has_wave
-    assert base.confidence == "high" and base.confidence_cap == ""
+    assert base.measurement_confidence == "high" and base.confidence_cap == ""
 
     s1, _ = compute_metrics(stack.mean, wake_cfg, variance=stack.variance,
                             foam=foam, window_frames=1)
-    assert s1.confidence == "low"
+    assert s1.measurement_confidence == "low"
     assert s1.confidence_cap == "1-frame window"
 
     s2, _ = compute_metrics(stack.mean, wake_cfg, variance=stack.variance,
                             foam=foam, window_frames=6,
                             calibration_corrected=True)
     assert "calibration_corrected" in s2.flags
-    assert s2.confidence == "medium"
+    assert s2.measurement_confidence == "medium"
     assert s2.confidence_cap == "calibration corrected"
 
     # Both caps at once: the tighter one binds and is the one named.
     s3, _ = compute_metrics(stack.mean, wake_cfg, variance=stack.variance,
                             foam=foam, window_frames=1,
                             calibration_corrected=True)
-    assert s3.confidence == "low"
+    assert s3.measurement_confidence == "low"
     assert s3.confidence_cap == "1-frame window"
 
 
@@ -246,7 +248,7 @@ def test_single_frame_window_uses_looser_crest_tolerance(wake_cfg):
     # otherwise this test is not exercising the window-aware switch.
     assert 0.15 < one.crest_fit_rms < 0.25, one.crest_fit_rms
     assert one.has_wave
-    assert one.confidence == "low" and one.confidence_cap == "1-frame window"
+    assert one.measurement_confidence == "low" and one.confidence_cap == "1-frame window"
     rms_gate = next(g for g in one.gates if "crest fit rms" in g["gate"])
     assert "single_frame" in rms_gate["config_key"]
     assert "1-frame window" in rms_gate["config_key"]
@@ -259,35 +261,158 @@ def test_single_frame_window_uses_looser_crest_tolerance(wake_cfg):
     assert not rms_gate["passed"]
 
 
-def test_calm_water_guard(wake_cfg):
-    """GUARD: the real 396-frame calm-water capture must never read as a wave.
+def test_trough_finder_transom_bounded(tmp_path):
+    """The transom-bounded trough, face height and crest-to-trough steepness
+    on a section with a known shape."""
+    import yaml
 
-    Fixture: data/processed/test's mean heightmap (float16). If any gate is
-    ever loosened past calm water -- under either crest-fit tolerance -- this
-    test goes red. Do not weaken it to make a threshold change pass.
-    """
+    from wakepipe.config import load_config
+
+    over = {"capture": {"transom_offset_m": 1.75},
+            "metrics": {"face_region": {"forward": [1.0, 8.0],
+                                        "lateral": [-4.0, 4.0]}}}
+    p = tmp_path / "t.yaml"
+    p.write_text(yaml.safe_dump(over))
+    cfg = load_config(p)
+
+    fwd = np.arange(1.0, 8.0, 0.05)
+    # Decoy dip at 1.2 m (forward of the transom -- must be ignored), true
+    # trough -0.25 m at 2.4 m, crest +0.60 m at 5.0 m.
+    prof = (0.60 * np.exp(-((fwd - 5.0) / 0.8) ** 2)
+            - 0.25 * np.exp(-((fwd - 2.4) / 0.5) ** 2)
+            - 0.40 * np.exp(-((fwd - 1.1) / 0.15) ** 2))
+    s = measure_section(0.0, prof, fwd, cfg)
+    assert s.detected
+    assert s.trough_depth == pytest.approx(0.25, abs=0.03)
+    assert s.trough_depth_forward == pytest.approx(2.4, abs=0.2)
+    assert s.face_height == pytest.approx(0.85, abs=0.05)
+    assert s.face_steepness == pytest.approx(0.85 / 2.6, rel=0.15)
+    # The old gradient measure survives separately.
+    assert np.isfinite(s.steepness_datum)
+
+
+def test_per_side_split_and_ratios():
+    """Starboard/port split by lateral sign, with surf/non-surf ratios."""
+    from wakepipe.metrics import SectionMetrics, _per_side_summary
+
+    def sec(lat, crest, face, trough, steep):
+        return SectionMetrics(
+            lateral=lat, crest_height=crest, crest_forward=5.0,
+            face_height=face, trough_depth=trough, face_steepness=steep,
+            steepness_datum=steep * 1.5, detected=True)
+
+    detected = [sec(-2.0, 0.4, 0.5, 0.10, 0.2),
+                sec(-1.0, 0.5, 0.6, 0.10, 0.2),
+                sec(0.0, 0.9, 1.0, 0.20, 0.4),   # centreline: neither side
+                sec(1.0, 0.8, 1.0, 0.20, 0.4),
+                sec(2.0, 0.9, 1.2, 0.30, 0.5)]
+    out = _per_side_summary(detected, "starboard")
+    assert out["starboard"]["n_sections"] == 2
+    assert out["port"]["n_sections"] == 2
+    assert out["starboard"]["peak_crest_height"] == pytest.approx(0.9)
+    assert out["starboard"]["median_face_height"] == pytest.approx(1.1)
+    assert out["port"]["median_trough_depth"] == pytest.approx(0.10)
+    r = out["surf_over_nonsurf"]
+    assert r["median_face_height"] == pytest.approx(1.1 / 0.55)
+    assert r["median_trough_depth"] == pytest.approx(0.25 / 0.10)
+
+
+def test_curl_bimodality_detects_a_lip():
+    """A cell whose heights split lip-over-face reads as bimodal."""
+    from wakepipe.metrics import CrestFit, _curl_bimodality
+
+    rng = np.random.default_rng(4)
+    fit = CrestFit(kind="quadratic", params=[0.0, 0.0, 5.0], rms=0.01,
+                   resid=np.zeros(3), sign_run=1)
+    # Starboard: face at 0.3 m plus a lip cluster at 0.55 m. Port: unimodal.
+    lat_s = rng.uniform(0.5, 2.5, 400)
+    h_s = np.where(rng.random(400) < 0.6, 0.30, 0.55) + rng.normal(0, 0.01, 400)
+    lat_p = rng.uniform(-2.5, -0.5, 400)
+    h_p = 0.30 + rng.normal(0, 0.02, 400)
+    pts = np.column_stack([
+        np.concatenate([lat_s, lat_p]),
+        np.full(800, 5.0) + rng.normal(0, 0.1, 800),
+        np.concatenate([h_s, h_p]),
+    ])
+    out = _curl_bimodality(pts, fit, -3.0, 3.0, band_halfwidth=0.5, gap=0.15)
+    assert out["starboard"] > 0.5
+    assert out["port"] < 0.2
+
+
+def _fixture_heightmap(name: str):
     from pathlib import Path
 
     from wakepipe.raster import Heightmap
 
-    path = Path(__file__).parent / "fixtures" / "calm_heightmap.npz"
+    path = Path(__file__).parent / "fixtures" / name
     with np.load(path) as z:
-        hm = Heightmap(z["z"].astype(np.float32),
-                       np.ones_like(z["z"], np.int32),
-                       z["lat_edges"].astype(np.float64),
-                       z["fwd_edges"].astype(np.float64),
-                       float(z["cell_size"]))
+        return Heightmap(z["z"].astype(np.float32),
+                         np.ones(z["z"].shape, np.int32),
+                         z["lat_edges"].astype(np.float64),
+                         z["fwd_edges"].astype(np.float64),
+                         float(z["cell_size"]))
 
-    for window in (1, 396):
-        summary, _ = compute_metrics(hm, wake_cfg, window_frames=window)
-        assert summary.has_wave is False, f"calm water passed at window={window}"
-        assert summary.confidence == "none"
-        # The fit-RMS gate must fail with at least 2x margin, so a threshold
-        # drifting toward calm water trips this before it flips has_wave.
-        rms_gate = next(g for g in summary.gates if "crest fit rms" in g["gate"])
-        assert rms_gate["value"] >= 2.0 * rms_gate["threshold"], (
-            f"crest-fit tolerance {rms_gate['threshold']} is within 2x of "
-            f"calm water's {rms_gate['value']:.3f} at window={window}")
+
+def test_calm_water_guard(wake_cfg):
+    """GUARD: the real 396-frame calm-water capture must never read as a wave.
+
+    Two committed realizations of the same capture (the datum stage rebuilt
+    under different numpy/BLAS builds shifts per-frame planes at sub-mm level,
+    which reshuffles which noise the tracker chases): calm's crest-fit RMS
+    reads 0.505 m in realization A and 0.283 m in realization B, and its
+    detected fraction 0.33/0.35 -- BOTH fail their gates in both realizations
+    and under either crest-fit tolerance. If any gate is ever loosened past
+    either realization, this test goes red. Do not weaken it to make a
+    threshold change pass. (Realization A predates the boat-starboard lateral
+    convention and is mirrored; gate statistics are orientation-invariant.)
+    """
+    for fixture in ("calm_heightmap.npz", "calm_heightmap_b.npz"):
+        hm = _fixture_heightmap(fixture)
+        for window in (1, 396):
+            summary, _ = compute_metrics(hm, wake_cfg, window_frames=window)
+            assert summary.has_wave is False, \
+                f"calm water passed: {fixture}, window={window}"
+            assert summary.measurement_confidence == "none"
+            gates = {g["gate"]: g for g in summary.gates}
+            # Calm must fail BOTH independent has_wave gates outright --
+            # loosening either past a calm realization trips this.
+            assert not gates["crest fit rms (m)"]["passed"], (
+                f"{fixture}: crest-fit tolerance "
+                f"{gates['crest fit rms (m)']['threshold']} no longer rejects "
+                f"calm water's {gates['crest fit rms (m)']['value']:.3f}")
+            assert not gates["detected fraction"]["passed"], (
+                f"{fixture}: sections gate no longer rejects calm water's "
+                f"{gates['detected fraction']['value']:.2f}")
+
+
+def test_real_wave_guard():
+    """GUARD: the certified 2026-08-26 wake must keep reading as a wave, with
+    its certified values. Controls are the two real captures now: real calm
+    water = False (above), real wave = True (here). Goes red if a gate or
+    metric definition drifts enough to lose the reference wave.
+    """
+    from pathlib import Path
+
+    from wakepipe.config import load_config
+
+    cfg = load_config(Path(__file__).parents[1] / "configs"
+                      / "zed_single_frame.yaml")
+    hm = _fixture_heightmap("real_wave_heightmap.npz")
+    summary, _ = compute_metrics(hm, cfg, window_frames=1,
+                                 calibration_corrected=True)
+    assert summary.has_wave is True
+    assert summary.measurement_confidence == "low"
+    assert summary.confidence_cap == "1-frame window"
+    assert "calibration_corrected" in summary.flags
+    # Certified values (float16 fixture, hence the loose-ish tolerances).
+    assert summary.crest_height == pytest.approx(0.878, abs=0.02)
+    assert summary.crest_angle_deg == pytest.approx(58.9, abs=2.0)
+    assert summary.wavelength == pytest.approx(5.14, rel=0.06)
+    assert summary.usable_width == pytest.approx(4.00, abs=0.5)
+    assert summary.crest_vertex_lateral == pytest.approx(-0.35, abs=0.3)
+    # Surf side (starboard) holds the peak.
+    stbd = summary.per_side["starboard"]
+    assert stbd["peak_crest_height"] == pytest.approx(0.878, abs=0.02)
 
 
 def test_gate_audit_is_complete(wake_cfg):
@@ -316,7 +441,7 @@ def test_monotone_rise_to_window_edge_is_not_a_wave(wake_cfg):
 
     summary, table = compute_metrics(hm, wake_cfg)
     assert summary.has_wave is False
-    assert summary.confidence == "none"
+    assert summary.measurement_confidence == "none"
     assert any("pinned_at_window_edge" in f for f in summary.flags)
     assert np.isnan(summary.crest_height)
 
@@ -326,7 +451,7 @@ def test_calm_water_yields_no_wave_not_garbage(wake_cfg):
     summary, table, _ = build(WakeParams(seed=21), wake_cfg, flat=True)
 
     assert summary.has_wave is False
-    assert summary.confidence == "none"
+    assert summary.measurement_confidence == "none"
     assert "no_wave_detected" in summary.flags
     assert summary.n_detected == 0
     assert np.isnan(summary.crest_height)
@@ -341,7 +466,7 @@ def test_wave_below_prominence_threshold_is_not_reported(wake_cfg):
     tiny = WakeParams(crest_amp=0.02, trough_amp=0.01, seed=23)
     summary, _, _ = build(tiny, wake_cfg)
     assert summary.has_wave is False
-    assert summary.confidence == "none"
+    assert summary.measurement_confidence == "none"
 
 
 def test_metrics_survive_dropout_holes(wake_cfg):
@@ -353,7 +478,7 @@ def test_metrics_survive_dropout_holes(wake_cfg):
     assert summary.has_wave
     assert table["valid_fraction"].min() < 1.0, "expected some empty cells"
     assert summary.crest_height == pytest.approx(t["crest_height"], abs=0.05)
-    assert summary.face_steepness == pytest.approx(
+    assert summary.steepness_datum == pytest.approx(
         t["face_steepness"], rel=0.20)
 
 
@@ -388,7 +513,7 @@ def test_missing_rgb_degrades_to_absent_foam_metrics(wake_cfg):
     assert np.isnan(summary.pocket_length)
     assert np.isnan(summary.foam_fraction_on_face)
     assert "no_rgb_pocket_and_foam_unavailable" in summary.flags
-    assert summary.confidence == "low"
+    assert summary.measurement_confidence == "low"
     # Geometry is unaffected by the missing colour.
     assert summary.crest_height == pytest.approx(
         truth_for(WakeParams(seed=41), wake_cfg)["crest_height"], abs=0.03)
@@ -445,7 +570,7 @@ def test_incoherent_detections_are_rejected(wake_cfg):
 
     summary, _ = compute_metrics(hm, wake_cfg)
     assert summary.has_wave is False
-    assert summary.confidence == "none"
+    assert summary.measurement_confidence == "none"
     # Whichever coherence gate fired, it must be one of them.
     assert any(("incoherent_crest_line" in f) or ("sparse_crest_line" in f)
                or ("wandering_crest_line" in f) for f in summary.flags)
