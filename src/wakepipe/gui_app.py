@@ -65,9 +65,26 @@ def _metrics(run_dir: Path) -> dict:
         return {}
     try:
         with open(p) as fh:
-            return json.load(fh)
+            m = json.load(fh)
     except (OSError, json.JSONDecodeError):
         return {}
+    # Runs written before the rename carry the old key.
+    if "measurement_confidence" not in m and "confidence" in m:
+        m["measurement_confidence"] = m["confidence"]
+    return m
+
+
+def _is_dev_run(r) -> bool:
+    """Synthetic (dev) runs: unit-test scaffolding, not references."""
+    src = str(getattr(r, "source", "") or "")
+    return "synth" in r.name.lower() or "synth" in Path(src).name.lower()
+
+
+def _visible_runs(runs):
+    """Hide dev/synthetic runs unless the sidebar toggle shows them."""
+    if st.session_state.get("show_dev_runs"):
+        return list(runs)
+    return [r for r in runs if not _is_dev_run(r)]
 
 
 def _num(v) -> float:
@@ -317,7 +334,7 @@ def _render_progress(run_dir: Path, run_name: str) -> None:
 # ----------------------------------------------------------------------
 
 def tab_runs() -> None:
-    runs = discover_runs(PROCESSED)
+    runs = _visible_runs(discover_runs(PROCESSED))
     if not runs:
         st.info(f"No runs found under `{PROCESSED}`. Create one in **New Run**.")
         return
@@ -421,20 +438,60 @@ def _render_run_detail(run_dir: Path, name: str) -> None:
             st.dataframe(d.head(200), hide_index=True, width="stretch")
 
     if m:
-        with st.expander("Scorecard — surf-side values vs target bands",
+        with st.expander("Scorecard and per-side split",
                          expanded=bool(m.get("has_wave"))):
             from wakepipe.config import load_config as _lc
             from wakepipe.report import scorecard_rows as _sc_rows
             cfg_file_ = run_dir / "config.yaml"
             run_cfg = _lc(cfg_file_ if cfg_file_.exists() else None)
-            rows_sc = _sc_rows(m, run_cfg)
-            ui.table(st, ["metric", "value", "target band", "status"],
-                     [[r["label"],
-                       _show(r["value"]) if r["value"] is not None else "—",
-                       f"{r['lo']:g} – {r['hi']:g}", r["status"]]
-                      for r in rows_sc], num_cols={1})
-            st.caption("anchor: 2026-08-26 reference wave; no overall grade "
-                       "yet — comes from the rider-rating matrix")
+            side_col, score_col = st.columns([1, 1.3])
+            with side_col:
+                ui.section(st, "Per side — surf vs non-surf")
+                ps = m.get("per_side") or {}
+                surf = m.get("surf_side", "none")
+                if ps.get("starboard", {}).get("n_sections") or \
+                        ps.get("port", {}).get("n_sections"):
+                    # Same rows as the report's per-side table.
+                    rows_ps = [
+                        ("peak crest (m)", "peak_crest_height"),
+                        ("crest fwd @ peak (m)", "crest_forward_at_peak"),
+                        ("median face height (m)", "median_face_height"),
+                        ("median trough depth (m)", "median_trough_depth"),
+                        ("median steepness", "median_face_steepness"),
+                        ("max face slope", "max_face_slope"),
+                    ]
+                    ratios = ps.get("surf_over_nonsurf", {})
+                    hdr = ["", "stbd" + (" *" if surf == "starboard" else ""),
+                           "port" + (" *" if surf == "port" else ""), "s/p"]
+                    body = []
+                    for label, key in rows_ps:
+                        r = ratios.get(key)
+                        if surf == "port" and isinstance(r, float) \
+                                and np.isfinite(r) and r != 0:
+                            r = 1.0 / r
+                        body.append([label,
+                                     _show(ps.get("starboard", {}).get(key)),
+                                     _show(ps.get("port", {}).get(key)),
+                                     _show(r)])
+                    bf = (m.get("curl") or {}).get("bimodal_fraction", {})
+                    body.append(["curl: bimodal fraction",
+                                 _show(bf.get("starboard")),
+                                 _show(bf.get("port")), "—"])
+                    ui.table(st, hdr, body, num_cols={1, 2, 3})
+                    st.caption(f"* surf side: {surf}. Cleanliness and foam "
+                               "need multi-frame / RGB.")
+                else:
+                    st.caption("no per-side data (no wave certified)")
+            with score_col:
+                ui.section(st, "Scorecard — surf-side values vs target bands")
+                rows_sc = _sc_rows(m, run_cfg)
+                ui.table(st, ["metric", "value", "target band", "status"],
+                         [[r["label"],
+                           _show(r["value"]) if r["value"] is not None else "—",
+                           f"{r['lo']:g} – {r['hi']:g}", r["status"]]
+                          for r in rows_sc], num_cols={1})
+                st.caption("anchor: 2026-08-26 reference wave; no overall "
+                           "grade yet — comes from the rider-rating matrix")
 
     sections = run_dir / "metrics.csv"
     if sections.exists():
@@ -496,7 +553,7 @@ def _delete_run_controls(run_dir: Path, name: str, state) -> None:
 # ----------------------------------------------------------------------
 
 def tab_inspect() -> None:
-    runs = [r for r in discover_runs(PROCESSED)
+    runs = [r for r in _visible_runs(discover_runs(PROCESSED))
             if (PROCESSED / r.name / "datum.parquet").exists()]
     if not runs:
         st.info("No run with a datum fit yet — the Inspect view needs "
@@ -523,17 +580,29 @@ _DELTA_STRIP = [
 
 
 def tab_compare() -> None:
-    runs = [r for r in discover_runs(PROCESSED)
+    runs = [r for r in _visible_runs(discover_runs(PROCESSED))
             if (PROCESSED / r.name / "heightmap.npz").exists()]
     if len(runs) < 2:
         st.info("Two runs with heightmaps are needed to compare. "
                 f"Found {len(runs)}.")
         return
 
+    # discover_runs is newest-first, so the defaults are the two most
+    # recently updated (real) runs. The old index-based defaults re-applied
+    # whenever any stage touched a run and reordered the list, silently
+    # resetting Run B. Widget keys alone are not enough either: Streamlit
+    # garbage-collects widget state when a rerun aborts before the widget is
+    # instantiated (e.g. the sidebar Refresh calls st.rerun()), so the chosen
+    # names are mirrored into plain session keys and re-seeded from there.
     names = [r.name for r in runs]
+    for key, default in (("cmp_a", names[0]), ("cmp_b", names[1])):
+        if st.session_state.get(key) not in names:
+            keep = st.session_state.get(f"{key}_keep")
+            st.session_state[key] = keep if keep in names else default
     c1, c2 = st.columns(2)
-    a = c1.selectbox("Run A", names, index=0)
-    b = c2.selectbox("Run B", names, index=min(1, len(names) - 1))
+    a = c1.selectbox("Run A", names, key="cmp_a")
+    b = c2.selectbox("Run B", names, key="cmp_b")
+    st.session_state["cmp_a_keep"], st.session_state["cmp_b_keep"] = a, b
     if a == b:
         st.warning("Pick two different runs.")
         return
@@ -660,10 +729,13 @@ def main() -> None:
         ui.section(st, "Paths")
         st.code(f"runs:    {PROCESSED}\nconfigs: {CONFIGS}\nreports: {REPORTS}",
                 language=None)
-        runs = discover_runs(PROCESSED)
+        runs = _visible_runs(discover_runs(PROCESSED))
         ui.sidebar_stat(st, "Runs", len(runs))
         waves = sum(1 for r in runs if r.headline.get("has_wave"))
         ui.sidebar_stat(st, "With a wave", waves)
+        st.toggle("Show dev (synthetic) runs", key="show_dev_runs",
+                  help="Synthetic runs are unit-test scaffolding, not "
+                       "references; the real captures are the controls.")
         if st.button("Refresh"):
             st.rerun()
         st.caption("Long stages run in a separate process; closing this page "

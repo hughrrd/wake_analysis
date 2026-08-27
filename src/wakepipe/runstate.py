@@ -198,6 +198,9 @@ def read_headline(run_dir: str | Path) -> dict[str, Any]:
             m = json.load(fh)
     except (OSError, json.JSONDecodeError):
         return {}
+    # Runs written before the rename carry the old "confidence" key.
+    if "measurement_confidence" not in m and "confidence" in m:
+        m["measurement_confidence"] = m["confidence"]
     keys = ("has_wave", "measurement_confidence",
             "measurement_confidence_reason", "crest_height", "face_steepness",
             "pocket_length", "wavelength", "usable_width", "crest_curvature",
