@@ -362,7 +362,7 @@ def _render_run_detail(run_dir: Path, name: str) -> None:
     if m:
         ui.cards(st, [
             ui.card("Crest height", _fmt(m.get("crest_height")), "m",
-                    sub=ui.pill(m.get("confidence", "—"))),
+                    sub=ui.pill(m.get("measurement_confidence", "—"))),
             ui.card("Face steepness", _fmt(m.get("face_steepness"))),
             ui.card("Wavelength", _fmt(m.get("wavelength"), 2), "m"),
             ui.card("Usable width", _fmt(m.get("usable_width"), 2), "m"),
@@ -382,9 +382,15 @@ def _render_run_detail(run_dir: Path, name: str) -> None:
         ui.section(st, "Metrics")
         if m:
             show = {k: v for k, v in m.items()
-                    if k not in ("flags", "run") and not isinstance(v, list)}
+                    if k not in ("flags", "run")
+                    and not isinstance(v, (list, dict))}
             ui.table(st, ["metric", "value"],
                      [[k, _show(v)] for k, v in show.items()], num_cols={1})
+            if m.get("measurement_confidence"):
+                st.caption(
+                    f"measurement confidence: {m['measurement_confidence']} — "
+                    f"{m.get('measurement_confidence_reason', '')} (how much "
+                    "to trust the numbers, not how good the wave is)")
         else:
             st.caption("metrics.json not present.")
     with c2:
@@ -413,6 +419,22 @@ def _render_run_detail(run_dir: Path, name: str) -> None:
             st.line_chart(d.set_index("frame_id")[["residual_rms",
                                                    "inlier_fraction"]])
             st.dataframe(d.head(200), hide_index=True, width="stretch")
+
+    if m:
+        with st.expander("Scorecard — surf-side values vs target bands",
+                         expanded=bool(m.get("has_wave"))):
+            from wakepipe.config import load_config as _lc
+            from wakepipe.report import scorecard_rows as _sc_rows
+            cfg_file_ = run_dir / "config.yaml"
+            run_cfg = _lc(cfg_file_ if cfg_file_.exists() else None)
+            rows_sc = _sc_rows(m, run_cfg)
+            ui.table(st, ["metric", "value", "target band", "status"],
+                     [[r["label"],
+                       _show(r["value"]) if r["value"] is not None else "—",
+                       f"{r['lo']:g} – {r['hi']:g}", r["status"]]
+                      for r in rows_sc], num_cols={1})
+            st.caption("anchor: 2026-08-26 reference wave; no overall grade "
+                       "yet — comes from the rider-rating matrix")
 
     sections = run_dir / "metrics.csv"
     if sections.exists():
@@ -595,7 +617,8 @@ def tab_compare() -> None:
 
 
 def _delta_rows(ma: dict, mb: dict) -> list[list[str]]:
-    keys = ["has_wave", "confidence", "crest_height", "crest_height_median",
+    keys = ["has_wave", "measurement_confidence", "crest_height",
+            "crest_height_median", "face_height_median", "trough_depth_median",
             "face_steepness", "wavelength", "usable_width", "crest_curvature",
             "pocket_length", "foam_fraction_on_face", "cleanliness_std",
             "n_detected", "face_fill_fraction"]

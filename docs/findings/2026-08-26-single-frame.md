@@ -237,3 +237,68 @@ calm water's 0.505 m.
 These numbers sit on top of the flatten correction (θ up to +160 mrad at the
 right image edge) and a single frame; treat them as provisional until a
 multi-frame capture with a recalibrated camera confirms them.
+
+## Update 2026-08-26 (evening): lateral sign, per-side metrics, scorecard
+
+### The lateral sign was mirrored
+
+Trace: raw X → `datum._build_frame` set `lateral = cross(forward, up-normal)`,
+which is **camera-right** for both ZED conventions; nothing downstream
+mirrors it; the report labelled that axis "starboard +". The wake camera
+looks **aft**, so camera-right is the boat's **port** side: every report
+before this fix printed port on the "starboard +" side. Fixed once at
+level-frame construction via `capture.camera_facing` (default `aft`); the
+fitted lateral axis is now persisted per frame in datum.parquet. Both runs
+re-ran end-to-end: every metric value identical (a mirror cannot change
+heights, RMS or angles), zed True / calm False as before. In the corrected
+convention the flatten ramp sits on **port — the non-surf side** (correction
++65.4 cm at lat −3 m/fwd 5 m vs −4.5 cm at lat +3 m), consistent with the
+cleaner reported surf side.
+
+Also note: the calm-water re-run (datum rebuilt under the current numpy/BLAS)
+shifts per-frame planes at sub-mm level, which reshuffles the tracked noise:
+calm's crest-fit RMS reads 0.283 m in this realization vs 0.505 m in the
+Aug-13 one (sections 0.35 vs 0.33 — both still fail both gates). The guard
+test now runs BOTH committed realizations, and the "2×" margin language in
+the config was corrected to the measured 0.28–0.51 m range. No threshold was
+changed.
+
+### Per-side (surf = starboard), transom at ~1.75 m aft of camera (estimate — measure)
+
+| | starboard (surf) | port | surf / non-surf |
+|---|---|---|---|
+| peak crest height | **0.878 m** @ 4.38 m from camera (~2.6 m aft of transom) | 0.773 m @ 4.38 m | 1.14 |
+| median crest height | 0.383 m | 0.444 m | 0.87 |
+| median face height | 0.383 m | 0.443 m | 0.87 |
+| median trough depth | −0.010 m (above datum) | +0.057 m | — |
+| median face steepness (crest-to-trough) | 0.120 | 0.134 | 0.89 |
+| max local face slope | 0.79 | 0.64 | 1.25 |
+
+V vertex at lateral **−0.35 m** (just port of centreline). The surf side
+holds the **peak** (+14%) and the steepest local face (+25%), but the port
+side carries slightly higher **median** face height and the deeper
+transom-bounded trough — the rider's "deeper trough on the surf side" is not
+what this frame measures (the ±1 m sections do show the starboard trough
+slightly deeper near the crest; the medians over all 16 sections do not).
+One frame, atop the calibration correction: treat as provisional.
+
+**Trough/curl definitions added:** per-section transom-bounded trough depth
+and position; face height = crest − that trough; face steepness is now
+crest-to-trough height over run (old gradient measure kept as
+`steepness_datum`: 0.640 combined). Curl indicators (provisional, never
+gates): max face slope 0.79 stbd / 0.64 port (threshold 1.0), lip bimodality
+fraction 0.00 / 0.00 (threshold 0.1) — **no curl detected in this frame's
+voxel store**; `possible_curl` not flagged. Cleanliness and foam need
+multi-frame / RGB — not measurable here.
+
+### Scorecard seeds (anchor: this wave's surf side — recalibrate from rider ratings)
+
+face height 0.30–0.50 m (0.383) · trough depth −0.10–0.15 m (−0.010) ·
+crest height 0.70–1.05 m (0.878) · face steepness 0.08–0.20 (0.120) ·
+wavelength 4.1–6.2 m (5.14) · usable width 3.2–4.8 m (4.00) ·
+crest angle 47–71° (58.9) · pocket 1.5–3.5 m (n/a) · foam 0–0.15 (n/a) ·
+cleanliness 0–0.03 m std (n/a).
+
+"Confidence" is now **measurement_confidence** everywhere — it says how much
+to trust the numbers (this run: low — 1-frame window, calibration
+corrected), not how good the wave is.

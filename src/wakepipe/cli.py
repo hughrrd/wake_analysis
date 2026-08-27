@@ -139,6 +139,33 @@ def cmd_report(args) -> int:
     return 0
 
 
+def cmd_synth(args) -> int:
+    """DEV tool: generate a synthetic capture for unit-test scaffolding.
+
+    The synthetic wake is not a reference: the two real captures (the
+    2026-08-26 wake, the calm-water negative control) are the controls.
+    """
+    import runpy
+
+    script = (Path(__file__).resolve().parents[2] / "scripts"
+              / "make_synthetic_run.py")
+    if not script.exists():
+        print("error: scripts/make_synthetic_run.py not found -- the synth "
+              "generator ships with the repo checkout, not the package",
+              file=sys.stderr)
+        return 1
+    argv = [str(script), "--out", str(args.out), "--frames", str(args.frames)]
+    if args.flat:
+        argv.append("--flat")
+    old = sys.argv
+    try:
+        sys.argv = argv
+        runpy.run_path(str(script), run_name="__main__")
+    finally:
+        sys.argv = old
+    return 0
+
+
 def cmd_plot(args) -> int:
     from .viz import plot_run
     out = plot_run(args.run, args.out)
@@ -209,6 +236,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, default=None)
     _add_common(p)
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("synth",
+                       help="[dev] generate a synthetic capture "
+                            "(test scaffolding, not a reference)")
+    p.add_argument("--out", type=Path,
+                   default=Path("data/raw/synthetic_wake.xyz"))
+    p.add_argument("--frames", type=int, default=12)
+    p.add_argument("--flat", action="store_true")
+    p.set_defaults(func=cmd_synth)
 
     p = sub.add_parser("plot", help="2D overview figure for a run")
     p.add_argument("run", type=Path)

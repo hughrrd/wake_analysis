@@ -59,6 +59,65 @@ def window_label(stack) -> str:
     return f"{n} frames (ids {lo}–{hi}{gaps})"
 
 
+def scorecard_rows(summary: dict, cfg: Config) -> list[dict]:
+    """Resolve each scorecard metric to (label, value, band, status).
+
+    The value is the SURF-SIDE one where a per-side statistic exists, else
+    the combined summary value. Absent metrics are 'not measured' -- never a
+    failure. Shared by the report panel and the GUI Runs view.
+    """
+    sc = cfg.data.get("scorecard") or {}
+    side = (summary.get("per_side") or {}).get(summary.get("surf_side"), {})
+    per_side_key = {
+        "face_height": "median_face_height",
+        "trough_depth": "median_trough_depth",
+        "crest_height": "peak_crest_height",
+        "face_steepness": "median_face_steepness",
+    }
+    rows = []
+    for key, spec in sc.items():
+        val = side.get(per_side_key.get(key, "")) if side else None
+        if val is None or not np.isfinite(val):
+            val = summary.get(key)
+        finite = isinstance(val, (int, float)) and np.isfinite(val)
+        lo, hi = (float(spec["range"][0]), float(spec["range"][1]))
+        status = ("not measured" if not finite
+                  else "in band" if lo <= val <= hi
+                  else "below" if val < lo else "above")
+        rows.append({"key": key, "label": spec.get("label", key),
+                     "value": (float(val) if finite else None),
+                     "lo": lo, "hi": hi, "status": status})
+    return rows
+
+
+def _sections_figure(hm, summary, transom_offset, out: Path) -> Path:
+    """Standalone port/starboard cross-section comparison figure."""
+    fig, ax = plt.subplots(figsize=(10.5, 6.5))
+    for lat in (-3, -2, -1, 0, 1, 2, 3):
+        j = int(np.argmin(np.abs(hm.lat_centers - lat)))
+        style = "-" if lat > 0 else ("--" if lat < 0 else "-")
+        colour = ("k" if lat == 0
+                  else plt.get_cmap("viridis")((abs(lat)) / 3.5))
+        ax.plot(hm.fwd_centers, hm.z[:, j], style, color=colour, lw=1.6,
+                label=f"{lat:+d} m" if lat else "0 (centre)")
+    ax.axhline(0, color="k", lw=0.7)
+    if transom_offset is not None:
+        ax.axvline(float(transom_offset), color="#37474f", lw=1.2, ls=":")
+        ax.text(float(transom_offset) + 0.05, ax.get_ylim()[1] * 0.9,
+                "transom (est.)", fontsize=8, color="#37474f")
+    surf = summary.surf_side
+    ax.set(xlabel="downrange (m)", ylabel="height above datum (m)",
+           title="Cross-sections by side — starboard solid"
+                 + (" (surf side)" if surf == "starboard" else "")
+                 + ", port dashed"
+                 + (" (surf side)" if surf == "port" else ""))
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8, title="lateral (starboard +)", ncol=2)
+    fig.savefig(out, dpi=130, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
 def build_report(
     root: str | Path, cfg: Config | None = None, out: str | Path | None = None,
     *, n_sections: int = 5,
@@ -66,6 +125,7 @@ def build_report(
     """Render the run report to `reports/<run>_report.png`."""
     root = Path(root)
     cfg = cfg or load_config()
+    transom_offset = cfg.data.get("capture", {}).get("transom_offset_m")
     stack = load_heightmap(root)
     hm = stack.mean
     # The stored heightmap already contains the flatten correction; the report
@@ -83,12 +143,13 @@ def build_report(
     lim = _sym_limit(hm.z)
 
     # Rows: main three, then the gate-audit table, then (optionally) flatten.
-    n_rows = 5 if flat_model is not None else 4
-    ratios = [1.5, 1.0, 0.95, 0.40] + ([0.75] if flat_model is not None else [])
-    fig = plt.figure(figsize=(17.5, 15.3 + (3.4 if flat_model is not None else 0)))
+    n_rows = 6 if flat_model is not None else 5
+    ratios = ([1.5, 1.0, 0.95, 0.40, 0.85]
+              + ([0.75] if flat_model is not None else []))
+    fig = plt.figure(figsize=(17.5, 18.4 + (3.4 if flat_model is not None else 0)))
     gs = GridSpec(n_rows, 3, figure=fig, height_ratios=ratios,
                   hspace=0.42, wspace=0.30)
-    flat_row = 4
+    flat_row = 5
 
     # ---- 1. mean heightmap with crest line ----------------------------
     ax = fig.add_subplot(gs[0, :2])
@@ -116,6 +177,11 @@ def build_report(
                else np.linspace(hm.lat_centers[0], hm.lat_centers[-1], n_sections))
     for s in sec_lat:
         ax.axvline(s, color="k", lw=0.7, ls=":", alpha=0.55)
+    if transom_offset is not None and \
+            hm.fwd_edges[0] <= float(transom_offset) <= hm.fwd_edges[-1]:
+        ax.axhline(float(transom_offset), color="#37474f", lw=1.3, ls="--")
+        ax.text(hm.lat_edges[0] + 0.15, float(transom_offset) + 0.08,
+                "transom (est.)", fontsize=7.5, color="#37474f")
     ax.set(xlabel="lateral (m, starboard +)", ylabel="downrange (m)",
            title=f"Mean heightmap — {window_label(stack)} @ "
                  f"{hm.cell_size * 100:.0f} cm  (fill {hm.fill_fraction * 100:.0f}%)")
@@ -126,23 +192,29 @@ def build_report(
     ax.axis("off")
     conf_colour = {"high": "#1b5e20", "medium": "#9e9d24", "low": "#e65100",
                    "none": "#b71c1c"}
-    conf_text = summary.confidence + (
-        f" (cap: {summary.confidence_cap})" if summary.confidence_cap else "")
     fit_text = (f"{summary.crest_fit_kind} "
                 f"rms {_fmt(summary.crest_fit_rms, 'm', 2)}"
                 if summary.crest_fit_kind else _ABSENT)
+    peak_text = _fmt(summary.crest_forward_at_peak, " m", 2)
+    if transom_offset is not None and \
+            np.isfinite(summary.crest_forward_at_peak):
+        peak_text += (f" (~{summary.crest_forward_at_peak - float(transom_offset):.1f}"
+                      f" m aft of transom)")
     rows = [
         ("wave detected", "yes" if summary.has_wave else "NO"),
-        ("confidence", conf_text),
+        ("meas. confidence", summary.measurement_confidence),
         ("crest height", _fmt(summary.crest_height, " m")),
         ("  median / section", _fmt(summary.crest_height_median, " m")),
+        ("face height (median)", _fmt(summary.face_height_median, " m")),
+        ("trough depth (median)", _fmt(summary.trough_depth_median, " m")),
         ("face steepness", _fmt(summary.face_steepness, "", 3)),
+        ("  gradient (datum)", _fmt(summary.steepness_datum, "", 3)),
         ("wavelength", _fmt(summary.wavelength, " m", 2)),
         ("usable width", _fmt(summary.usable_width, " m", 2)),
-        ("crest curvature", _fmt(summary.crest_curvature, " 1/m", 4)),
         ("crest angle", _fmt(summary.crest_angle_deg, " deg", 1)),
+        ("V vertex lateral", _fmt(summary.crest_vertex_lateral, " m", 2)),
         ("crest model", fit_text),
-        ("crest fwd @ peak", _fmt(summary.crest_forward_at_peak, " m", 2)),
+        ("crest fwd @ peak", peak_text),
         ("pocket length", _fmt(summary.pocket_length, " m", 2)),
         ("foam on face", _fmt(summary.foam_fraction_on_face, "", 3)),
         ("cleanliness (std)", _fmt(
@@ -153,30 +225,32 @@ def build_report(
                            if np.isfinite(summary.face_fill_fraction) else np.nan,
                            " %", 0)),
     ]
-    y = 0.98
+    y = 0.99
     ax.text(0.0, y, "METRICS", fontsize=11, weight="bold", va="top")
-    y -= 0.06
+    y -= 0.05
     for key, val in rows:
         colour = "k"
         weight = "normal"
-        if key == "confidence":
-            colour = conf_colour.get(summary.confidence, "k")
+        if key == "meas. confidence":
+            colour = conf_colour.get(summary.measurement_confidence, "k")
             weight = "bold"
         if key == "wave detected" and val == "NO":
             colour, weight = conf_colour["none"], "bold"
-        ax.text(0.0, y, key, fontsize=9, va="top")
-        ax.text(1.0, y, val, fontsize=9, va="top", ha="right",
+        ax.text(0.0, y, key, fontsize=8.5, va="top")
+        ax.text(1.0, y, val, fontsize=8.5, va="top", ha="right",
                 color=colour, weight=weight)
-        y -= 0.052
-        if key == "confidence":
-            # The structural caps, stated where the value is read.
-            ax.text(0.03, y, "1-frame window caps at low;", fontsize=6.5,
+        y -= 0.044
+        if key == "meas. confidence":
+            ax.text(0.03, y, f"{summary.measurement_confidence_reason}",
+                    fontsize=6.5, va="top", color=colour, style="italic")
+            y -= 0.028
+            ax.text(0.03, y, "how much to trust the numbers,",
+                    fontsize=6.5, va="top", color="#555555", style="italic")
+            y -= 0.026
+            ax.text(0.03, y, "not how good the wave is", fontsize=6.5,
                     va="top", color="#555555", style="italic")
             y -= 0.032
-            ax.text(0.03, y, "calibration-corrected caps at medium",
-                    fontsize=6.5, va="top", color="#555555", style="italic")
-            y -= 0.038
-    y -= 0.02
+    y -= 0.015
     ax.text(0.0, y, "FLAGS", fontsize=10, weight="bold", va="top")
     y -= 0.05
     if summary.flags:
@@ -317,6 +391,92 @@ def build_report(
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
 
+    # ---- 8c. per-side table --------------------------------------------
+    ax = fig.add_subplot(gs[4, 0])
+    ax.axis("off")
+    ax.text(0.0, 1.0, "PER SIDE — surf vs non-surf", fontsize=10,
+            weight="bold", va="top")
+    ps = summary.per_side or {}
+    surf = summary.surf_side
+    if ps.get("starboard", {}).get("n_sections") or \
+            ps.get("port", {}).get("n_sections"):
+        cols = [(0.00, ""), (0.46, "stbd"), (0.68, "port"), (0.88, "s/p")]
+        for x, lab in cols[1:]:
+            tag = " *" if surf == {"stbd": "starboard", "port": "port",
+                                   "s/p": ""}.get(lab, "") else ""
+            ax.text(x, 0.90, lab + tag, fontsize=8, weight="bold", va="top")
+        rows_ps = [
+            ("peak crest (m)", "peak_crest_height", 3),
+            ("crest fwd @ peak (m)", "crest_forward_at_peak", 2),
+            ("median face height (m)", "median_face_height", 3),
+            ("median trough depth (m)", "median_trough_depth", 3),
+            ("median steepness", "median_face_steepness", 3),
+            ("max face slope", "max_face_slope", 2),
+        ]
+        ratios_d = ps.get("surf_over_nonsurf", {})
+        y = 0.80
+        for label, key, dig in rows_ps:
+            s_v = ps.get("starboard", {}).get(key)
+            p_v = ps.get("port", {}).get(key)
+            r = ratios_d.get(key)
+            if surf == "port" and r is not None and np.isfinite(r) and r != 0:
+                r = 1.0 / r   # displayed column ratio is always stbd/port
+            ax.text(0.00, y, label, fontsize=8, va="top")
+            for x, v in ((0.46, s_v), (0.68, p_v), (0.88, r)):
+                ax.text(x, y, _fmt(v, "", dig) if v is not None else _ABSENT,
+                        fontsize=8, va="top")
+            y -= 0.085
+        bf = (summary.curl or {}).get("bimodal_fraction", {})
+        ax.text(0.00, y, "curl: bimodal fraction", fontsize=8, va="top")
+        ax.text(0.46, y, _fmt(bf.get("starboard"), "", 2), fontsize=8, va="top")
+        ax.text(0.68, y, _fmt(bf.get("port"), "", 2), fontsize=8, va="top")
+        y -= 0.085
+        ax.text(0.00, y, f"* surf side: {surf}. Cleanliness and foam need "
+                         "multi-frame / RGB — not measurable on this frame.",
+                fontsize=6.6, va="top", color="#555555", style="italic")
+    else:
+        ax.text(0.0, 0.8, "no per-side data (no wave certified)", fontsize=9,
+                va="top", color="#777777")
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+
+    # ---- 8d. scorecard -------------------------------------------------
+    ax = fig.add_subplot(gs[4, 1:])
+    ax.axis("off")
+    ax.text(0.0, 1.0, "SCORECARD — surf-side values vs target bands "
+            "(anchor: 2026-08-26 reference wave)", fontsize=10,
+            weight="bold", va="top")
+    rows_sc = scorecard_rows(summary.to_dict(), cfg)
+    y = 0.88
+    band_x0, band_x1 = 0.42, 0.72       # target band in panel coordinates
+    status_colour = {"in band": "#1b5e20", "below": "#e65100",
+                     "above": "#e65100", "not measured": "#9e9e9e"}
+    for r in rows_sc:
+        ax.text(0.0, y, r["label"], fontsize=8, va="top")
+        ax.add_patch(plt.Rectangle((band_x0, y - 0.052), band_x1 - band_x0,
+                                   0.045, color="#1b5e20", alpha=0.15))
+        ax.text(band_x0, y - 0.066, f"{r['lo']:g}", fontsize=6, va="top",
+                color="#777777")
+        ax.text(band_x1, y - 0.066, f"{r['hi']:g}", fontsize=6, va="top",
+                ha="right", color="#777777")
+        if r["value"] is not None:
+            span = max(r["hi"] - r["lo"], 1e-9)
+            x = band_x0 + (band_x1 - band_x0) * (r["value"] - r["lo"]) / span
+            x = min(max(x, 0.30), 0.86)
+            ax.plot([x], [y - 0.030], marker="v", ms=7,
+                    color=status_colour[r["status"]], clip_on=False)
+            ax.text(0.90, y, f"{r['value']:.3g} — {r['status']}", fontsize=8,
+                    va="top", color=status_colour[r["status"]])
+        else:
+            ax.text(0.90, y, "not measured", fontsize=8, va="top",
+                    color=status_colour["not measured"])
+        y -= 0.092
+    ax.text(0.0, y - 0.01, "no overall grade yet — comes from the "
+            "rider-rating matrix", fontsize=7, va="top", color="#555555",
+            style="italic")
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+
     # ---- 9. flatten calibration panels (only when the stage ran) -------
     if flat_model is not None:
         d = flat_model.diagnostics
@@ -327,7 +487,7 @@ def build_report(
         ax.plot(np.degrees(u), flat_model.theta(u) * 1000, lw=1.8,
                 color="#b71c1c")
         ax.axhline(0, color="k", lw=0.7)
-        ax.set(xlabel="image azimuth (deg, starboard +)",
+        ax.set(xlabel="image azimuth (deg, camera-right +)",
                ylabel="theta (mrad)",
                title="Fitted calibration error theta(u)\n"
                      "correction = theta × range, SUBTRACTED from all heights")
@@ -388,7 +548,9 @@ def build_report(
         f"{meta['total_points']:,} points, rgb={meta['has_rgb']}   |   "
         f"averaging window: {window_label(stack)}   |   "
         f"datum residual median {datum.residual_rms.median() * 1000:.1f} mm, "
-        f"{flagged} frame(s) flagged   |   confidence: {summary.confidence}",
+        f"{flagged} frame(s) flagged   |   measurement confidence: "
+        f"{summary.measurement_confidence} "
+        f"({summary.measurement_confidence_reason})",
         fontsize=12.5,
     )
 
@@ -396,4 +558,7 @@ def build_report(
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=105, bbox_inches="tight")
     plt.close(fig)
+    # Companion figure: port/starboard cross-section comparison.
+    _sections_figure(hm, summary, transom_offset,
+                     out.with_name(f"{root.name}_sections.png"))
     return out

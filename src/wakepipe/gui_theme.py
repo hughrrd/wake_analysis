@@ -77,7 +77,7 @@ def wave_pill(metrics: dict) -> str:
         return pill("no metrics", "mutedp")
     if not metrics.get("has_wave"):
         return pill("no wave", "warn")
-    conf = metrics.get("confidence", "?")
+    conf = metrics.get("measurement_confidence", "?")
     kind = _PILL_KIND.get(conf, "mutedp")
     return pill(f"wave · {conf}", kind)
 

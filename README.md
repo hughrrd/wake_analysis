@@ -30,9 +30,13 @@ Two protections are in place, and both should be kept:
 2. **`test_datum.py::test_normal_points_up_not_down`** asserts the camera sits
    at `+camera_height` above the datum and that the up normal opposes raw `+Y`.
 
-Related: `lateral` is **starboard-positive**, built as `cross(forward, up)`. In
-this left-handed Y-down frame the opposite order yields a port-positive axis,
-which once sent the pocket-length search away from the whitewash.
+Related: `lateral` is **boat-starboard-positive**, and its sign depends on
+`capture.camera_facing`: `cross(forward, up-normal)` gives CAMERA-RIGHT, which
+is starboard only for a forward-facing camera. The wake mount looks **aft**,
+so starboard is camera-LEFT and the axis is negated (facing `aft`, the
+default). Every report before 2026-08-26 evening printed a mirrored
+"starboard +" label for this reason. The fitted lateral axis is persisted per
+frame in datum.parquet so rebuilds cannot re-derive the sign wrongly.
 
 ---
 
@@ -126,16 +130,25 @@ Useful extras: `--max-frames N` on convert for a quick slice, `--full-res` on
 datum/heightmap to use the full-resolution store, `wakepipe view <run>` for an
 interactive Open3D cloud, and `wakepipe plot <run>` for the 2D overview figure.
 
-### Try it without a capture
+### Reference run — the 2026-08-26 single-frame capture
+
+The pipeline's positive control is a real capture: the calibration-corrected
+single ZED SDK frame from the Yamaha 255X (surfing the starboard side).
 
 ```bash
-python scripts/make_synthetic_run.py --out data/raw/synthetic_wake.xyz --frames 12
-wakepipe convert data/raw/synthetic_wake.xyz --out data/processed/synth_wake -c configs/synthetic.yaml
-wakepipe datum data/processed/synth_wake -c configs/synthetic.yaml
-wakepipe heightmap data/processed/synth_wake -c configs/synthetic.yaml
-wakepipe metrics data/processed/synth_wake -c configs/synthetic.yaml
-wakepipe report data/processed/synth_wake -c configs/synthetic.yaml
+wakepipe convert data/raw/zed_single_2026-08-26.xyz --out data/processed/zed_single_2026-08-26_flat -c configs/zed_single_frame.yaml
+wakepipe datum data/processed/zed_single_2026-08-26_flat -c configs/zed_single_frame.yaml
+wakepipe flatten data/processed/zed_single_2026-08-26_flat -c configs/zed_single_frame.yaml
+wakepipe heightmap data/processed/zed_single_2026-08-26_flat -c configs/zed_single_frame.yaml
+wakepipe metrics data/processed/zed_single_2026-08-26_flat -c configs/zed_single_frame.yaml
+wakepipe report data/processed/zed_single_2026-08-26_flat -c configs/zed_single_frame.yaml
 ```
+
+The controls are the two REAL captures: this wake must read
+`has_wave = True` and the calm-water capture `False`
+(`tests/test_metrics.py::test_real_wave_guard` / `test_calm_water_guard`,
+both running on committed heightmap fixtures). A synthetic wake generator
+remains as unit-test scaffolding only — `wakepipe synth` (dev).
 
 ---
 
@@ -151,9 +164,10 @@ wakepipe report data/processed/synth_wake -c configs/synthetic.yaml
 | 5 — Visualisation & report | done |
 | GUI (Streamlit) | done |
 
-All stages are validated by a synthetic-wake test suite (152 tests, ~28 s, no
-large file needed) and have been run end-to-end on a synthetic wake, the real
-calm-water capture, and a single-frame ZED SDK export.
+All stages are validated by the test suite (157 tests, ~30 s, no large file
+needed). The controls are the two real captures — the 2026-08-26 wake (must
+read True) and the calm-water capture (must read False), both committed as
+heightmap fixtures; synthetic wakes remain as unit-test scaffolding.
 
 **Foam/pocket metrics require RGB**, which the current example export lacks.
 The code path is complete and tested against synthetic colour; it activates
@@ -272,9 +286,22 @@ one.
 
 Writes `metrics.csv` (one row per lateral cross-section) and `metrics.json`
 (run summary). Per section: crest height (trough-to-crest), crest and trough
-position, face steepness, prominence, valid fraction, and a reason when a
-section is rejected. Run summary adds wavelength, usable width, crest-line
-curvature, cleanliness, pocket length and foam fraction.
+position, the transom-bounded trough depth and downrange position, face
+height (crest minus that trough), face steepness (face height over the
+horizontal trough→crest run; the old max-gradient measure survives as
+`steepness_datum`), prominence, valid fraction, and a reason when a section
+is rejected. Run summary adds wavelength, usable width, crest-line curvature
+and angle, cleanliness, pocket length and foam fraction.
+
+With `capture.surf_side` set, crest statistics are also reported **per side**
+(surf vs non-surf, with ratios), and two provisional **curl indicators** are
+computed per side — the max local face slope from the sections, and the
+fraction of near-crest cells in the raw voxel store whose heights split into
+two clusters (lip over face, `metrics.curl.*` thresholds). Both flag
+`possible_curl(side)` but never gate. With `capture.transom_offset_m` set,
+downrange distances are also printed as "aft of transom" and the heightmap
+gets a transom line. Cleanliness and foam become per-side when the data allow
+(multi-frame / RGB); a single frame cannot measure them.
 
 Four detection subtleties, each found by the synthetic suite or the negative control:
 
@@ -330,14 +357,24 @@ evaluated up front and recorded in `metrics.json` under `gates` — name,
 measured value, threshold, pass/fail and the config key that controls it —
 and rendered as a table on the report. `has_wave` is decided once, from the
 whole audit, and every failed gate is flagged (not just the first), so a
-threshold can always be judged against all three reference datasets at once.
+threshold can always be judged against both real reference captures at once.
 
-**Confidence.** Every run reports `high` / `medium` / `low` / `none` plus
-explicit flags. Two structural caps sit above the flag-based level and are
-stated on the report next to the value: a **1-frame window can never exceed
-`low`** (no temporal evidence), and a **`calibration_corrected` run can never
-exceed `medium`** (heights include a fitted error model). The binding rule is
-recorded in `confidence_cap`.
+**Scorecard.** `configs/default.yaml`'s `scorecard` section holds a display
+name and target band per metric, seeded around the 2026-08-26 surf-side
+reference wave (user: essentially the boat's best) — recalibrate from rider
+ratings. The report and the GUI Runs view render each metric against its
+band; absent metrics show "not measured", never fail. No overall grade yet —
+that comes from the rider-rating matrix.
+
+**Measurement confidence.** Every run reports `measurement_confidence`
+(`high` / `medium` / `low` / `none`) plus explicit flags — it describes **how
+much to trust the numbers**, not how good the wave is, and is always printed
+with its reason (e.g. "low — 1-frame window, calibration corrected"). Two
+structural caps sit above the flag-based level and are stated on the report
+next to the value: a **1-frame window can never exceed `low`** (no temporal
+evidence), and a **`calibration_corrected` run can never exceed `medium`**
+(heights include a fitted error model). The binding rule is recorded in
+`confidence_cap`.
 Calm water yields `has_wave=False`, `confidence=none`, NaN metrics and a
 `no_wave_detected` flag — never a number invented from the noise floor. Missing
 RGB yields NaN pocket/foam with `no_rgb_pocket_and_foam_unavailable`, and
@@ -393,14 +430,15 @@ raises a clear error unless `capture.fps` is set.
 .venv/bin/python -m pytest -q
 ```
 
-152 tests, ~28 s, no large file required. `wakepipe.synth_wake` generates
+157 tests, ~30 s, no large file required. `wakepipe.synth_wake` generates
 parameterised wake surfaces — crest height, wavelength, face steepness,
 crest-line curvature, width, pocket/whitewash with synthetic RGB — in the same
 camera convention as the real export, with range-dependent stereo noise and
 slope-dependent dropout on the steep face. Every generator returns its ground
 truth.
 
-To generate a full synthetic run through the real ingest path:
+To generate a full synthetic run through the real ingest path (dev
+scaffolding only — `wakepipe synth` wraps the same script):
 
 ```bash
 python scripts/make_synthetic_run.py --out data/raw/synthetic_wake.xyz --frames 12
