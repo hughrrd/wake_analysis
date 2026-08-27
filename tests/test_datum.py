@@ -148,6 +148,7 @@ def test_rebuild_fit_preserves_forward_for_any_convention(cfg, params, tmp_path)
     d = fit.diagnostics()
     d["normal"] = json.dumps(d["normal"])
     d["forward"] = json.dumps(d["forward"])
+    d["lateral"] = json.dumps(d["lateral"])
     row = next(pd.DataFrame([{"frame_id": 0, **d}]).itertuples())
     rebuilt = _rebuild_fit(row)
 
@@ -156,6 +157,36 @@ def test_rebuild_fit_preserves_forward_for_any_convention(cfg, params, tmp_path)
     # Projections must agree: this is what the heightmap consumes.
     np.testing.assert_allclose(rebuilt.frame.project(xyz[:100]),
                                fit.frame.project(xyz[:100]), atol=1e-9)
+
+
+def test_lateral_is_boat_starboard_not_camera_right(cfg, params, tmp_path):
+    """The wake camera looks AFT, so boat starboard is camera-LEFT. A point on
+    the camera's right must land at NEGATIVE lateral when facing aft and
+    positive when facing forward."""
+    import yaml
+
+    from wakepipe.config import load_config
+
+    xyz, _, _ = synth_frame(params, flat=True)
+    # A probe on the camera's right: +X in both ZED conventions.
+    probe = np.array([[3.0, 1.0, 6.0]])
+
+    fits = {}
+    for facing in ("aft", "forward"):
+        over = {**cfg.data, "capture": {**cfg.data["capture"],
+                                        "camera_facing": facing}}
+        p = tmp_path / f"{facing}.yaml"
+        p.write_text(yaml.safe_dump(over))
+        fits[facing] = fit_datum(xyz.astype(np.float64), load_config(p))
+
+    aft = fits["aft"].frame.project(probe)[0, 0]
+    fwd = fits["forward"].frame.project(probe)[0, 0]
+    assert aft < 0 < fwd
+    assert aft == pytest.approx(-fwd, abs=1e-9)
+    # The persisted lateral vector carries the facing, so a rebuild without
+    # the config keeps the sign.
+    assert fits["aft"].diagnostics()["lateral"] == \
+        fits["aft"].frame.lateral.tolist()
 
 
 def test_tilt_deviation_flagging(cfg, params):

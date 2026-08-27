@@ -101,6 +101,17 @@ class Config:
         return v
 
     @property
+    def camera_facing(self) -> str:
+        """Which way the camera looks along the boat: 'aft' (default) or
+        'forward'. Decides the lateral sign: boat starboard is camera-LEFT
+        for an aft-facing camera and camera-right for a forward-facing one."""
+        v = str(self.data.get("capture", {}).get("camera_facing", "aft")).lower()
+        if v not in ("aft", "forward"):
+            raise ConfigError(
+                f"capture.camera_facing must be 'aft' or 'forward', got {v!r}")
+        return v
+
+    @property
     def fps(self) -> float | None:
         return self.section("capture", "fps")
 

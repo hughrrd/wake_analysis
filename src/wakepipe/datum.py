@@ -66,8 +66,10 @@ class PlaneFit:
         d = {k: v for k, v in asdict(self).items() if k != "frame"}
         d["normal"] = self.frame.normal.tolist()
         # Persisted so the frame can be rebuilt without the capture config:
-        # the forward hint differs per export convention (+z image, -z SDK).
+        # the forward hint differs per export convention (+z image, -z SDK),
+        # and the lateral sign depends on capture.camera_facing.
         d["forward"] = self.frame.forward.tolist()
+        d["lateral"] = self.frame.lateral.tolist()
         d["flags"] = list(self.flags)
         return d
 
@@ -132,8 +134,18 @@ def _orient(n: np.ndarray, d: float) -> tuple[np.ndarray, float]:
     return (-n, -d) if d < 0 else (n, d)
 
 
-def _build_frame(n: np.ndarray, d: float, forward_hint: np.ndarray) -> PlaneFrame:
-    """Complete the basis: `forward` is the camera axis projected onto the plane."""
+def _build_frame(
+    n: np.ndarray, d: float, forward_hint: np.ndarray,
+    facing: str = "forward",
+) -> PlaneFrame:
+    """Complete the basis: `forward` is the camera axis projected onto the plane.
+
+    Lateral is BOAT-STARBOARD-positive. cross(forward, up-normal) yields the
+    camera-RIGHT direction (for both supported ZED conventions), which is boat
+    starboard only when the camera faces forward; an aft-facing camera (the
+    wake mount) sees starboard on its LEFT, so the axis is negated. Decided
+    here, once, from capture.camera_facing -- never by per-file flips.
+    """
     f = forward_hint - n * float(n @ forward_hint)
     norm = np.linalg.norm(f)
     if norm < 1e-6:
@@ -141,10 +153,9 @@ def _build_frame(n: np.ndarray, d: float, forward_hint: np.ndarray) -> PlaneFram
             "forward axis is parallel to the plane normal; check capture.forward_axis"
         )
     f /= norm
-    # cross(forward, up) -- not cross(up, forward). The ZED IMAGE frame is
-    # left-handed (Y down), so the latter yields a port-positive lateral axis.
-    # Lateral is starboard-positive here, matching camera +X.
-    lat = np.cross(f, n)
+    lat = np.cross(f, n)          # camera-right, projected into the plane
+    if facing == "aft":
+        lat = -lat                # aft-facing camera: starboard is camera-left
     lat /= np.linalg.norm(lat)
     return PlaneFrame(normal=n, d=float(d), forward=f, lateral=lat)
 
@@ -184,7 +195,8 @@ def fit_datum(xyz: np.ndarray, cfg: Config) -> PlaneFit:
         seed=rp["seed"], subsample=rp["subsample"],
     )
     coarse_n, coarse_d = _orient(coarse_n, coarse_d)
-    coarse = _build_frame(coarse_n, coarse_d, cfg.forward_vector())
+    coarse = _build_frame(coarse_n, coarse_d, cfg.forward_vector(),
+                          facing=cfg.camera_facing)
 
     mask = roi_mask(coarse.project(xyz), roi)
     # Stereo depth error grows quadratically with range and can bow the whole
@@ -206,7 +218,7 @@ def fit_datum(xyz: np.ndarray, cfg: Config) -> PlaneFit:
         seed=rp["seed"], subsample=rp["subsample"],
     )
     n, d = _orient(n, d)
-    frame = _build_frame(n, d, cfg.forward_vector())
+    frame = _build_frame(n, d, cfg.forward_vector(), facing=cfg.camera_facing)
 
     resid = fit_pts @ n + d
     rms = float(np.sqrt(np.mean(resid[inl] ** 2))) if inl.any() else float("nan")

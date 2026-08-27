@@ -41,8 +41,11 @@ def flatten_enabled(cfg: Config) -> bool:
 def camera_azimuth(xyz: np.ndarray, cfg: Config) -> np.ndarray:
     """Horizontal image angle (radians) of each raw camera-frame point.
 
-    Built from the config axes: right = forward x up, so it is
-    starboard-positive for both supported ZED conventions.
+    Built from the config axes: right = forward x up, i.e. CAMERA-RIGHT
+    positive for both supported ZED conventions. This is deliberately an
+    image-space axis (the calibration error lives in the image), so it does
+    NOT flip with capture.camera_facing; for the aft-facing wake mount,
+    positive azimuth is the boat's port side.
     """
     f = cfg.forward_vector()
     right = np.cross(f, cfg.up_vector())
